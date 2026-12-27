@@ -57,6 +57,10 @@ fn default_inactivity_timeout_mins() -> u32 {
     5
 }
 
+fn default_check_for_updates() -> bool {
+    true
+}
+
 /// Visual appearance theme preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -111,6 +115,8 @@ pub struct Settings {
     pub remember_reading_position: bool,
     #[serde(default = "default_inactivity_timeout_mins")]
     pub inactivity_timeout_mins: u32,
+    #[serde(default = "default_check_for_updates")]
+    pub check_for_updates: bool,
 }
 
 impl Default for Settings {
@@ -131,6 +137,7 @@ impl Default for Settings {
             restore_session: default_restore_session(),
             remember_reading_position: default_remember_reading_position(),
             inactivity_timeout_mins: default_inactivity_timeout_mins(),
+            check_for_updates: default_check_for_updates(),
         }
     }
 }
@@ -160,6 +167,9 @@ pub struct DocumentPosition {
     pub zoom: f32,
     pub rotation: u16,
     pub updated_at: u64,
+    /// Kept at the top of the recent documents list and never pruned.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// Reading history map across documents.
@@ -329,6 +339,7 @@ mod tests {
             restore_session: false,
             remember_reading_position: true,
             inactivity_timeout_mins: 15,
+            check_for_updates: false,
         };
         let serialized = toml::to_string_pretty(&s).expect("serialize settings");
         let deserialized: Settings = toml::from_str(&serialized).expect("deserialize settings");
@@ -394,6 +405,7 @@ mod tests {
                 zoom: 1.5,
                 rotation: 0,
                 updated_at: 1700000000,
+                pinned: false,
             },
         );
         let json = serde_json::to_string(&history).expect("serialize history");

@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::thread;
@@ -10,7 +9,7 @@ use pdfium_render::prelude::*;
 use crate::annotations::{AnnotationColor, Highlight, TextBox};
 use crate::pdf::types::{
     CanonicalRect, CharBox, Command, DocId, Event, LineBox, LinkTarget, OutlineItem, PageLink,
-    PageSize, PageTextData, RenderResult, SearchMatch,
+    PageSize, PageTextData, RenderResult, SearchMatch, ThumbnailImage,
 };
 
 static PDFIUM_INSTANCE: OnceLock<Result<&'static Pdfium, String>> = OnceLock::new();
@@ -138,6 +137,7 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
     let mut doc_freehand_highlights: HashMap<DocId, Vec<Highlight>> = HashMap::new();
     let mut active_search: Option<ActiveSearch> = None;
     let mut annotation_scans: VecDeque<AnnotationScan> = VecDeque::new();
+    let mut thumbnails: VecDeque<(String, PathBuf)> = VecDeque::new();
     let mut cmd_queue: VecDeque<Command> = VecDeque::new();
 
     // Command loop: processes incoming UI requests sequentially on the worker thread.
@@ -145,7 +145,10 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
     loop {
         // If local queue is empty, wait for next command from channel
         if cmd_queue.is_empty() {
-            let next = if active_search.is_some() || !annotation_scans.is_empty() {
+            let next = if active_search.is_some()
+                || !annotation_scans.is_empty()
+                || !thumbnails.is_empty()
+            {
                 match rx_cmd.try_recv() {
                     Ok(cmd) => Some(cmd),
                     Err(crossbeam_channel::TryRecvError::Empty) => None,
@@ -166,6 +169,15 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
         while let Ok(pending_cmd) = rx_cmd.try_recv() {
             cmd_queue.push_back(pending_cmd);
         }
+
+        // Previews are never urgent: set them aside until everything else is done
+        cmd_queue.retain_mut(|c| match c {
+            Command::Thumbnail { key, path } => {
+                thumbnails.push_back((std::mem::take(key), std::mem::take(path)));
+                false
+            }
+            _ => true,
+        });
 
         // Fast scan: update latest_generations across all queued commands
         for c in &cmd_queue {
@@ -213,9 +225,13 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
 
         if let Some(cmd) = cmd {
             match cmd {
-                Command::Open { doc_id, path } => {
+                Command::Open {
+                    doc_id,
+                    path,
+                    password,
+                } => {
                     if let Some(pdfium) = pdfium_opt {
-                        match pdfium.load_pdf_from_file(&path, None) {
+                        match pdfium.load_pdf_from_file(&path, password.as_deref()) {
                             Ok(doc) => {
                                 let page_count = doc.pages().len() as usize;
                                 let mut page_sizes = Vec::with_capacity(page_count);
@@ -277,6 +293,12 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
                                     total_pages: page_count,
                                 });
                             }
+                            Err(PdfiumError::PdfiumLibraryInternalError(
+                                PdfiumInternalError::PasswordError,
+                            )) => {
+                                let _ = tx_evt.send(Event::PasswordRequired { doc_id });
+                                ctx.request_repaint();
+                            }
                             Err(err) => {
                                 let _ = tx_evt.send(Event::OpenError {
                                     doc_id,
@@ -332,23 +354,7 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
                                         &mut doc_freehand_highlights,
                                     );
 
-                                    // Strip external FreeText, Text notes, or Popup annotations so PDFium
-                                    // never rasterizes solid background blocks or opaque rectangles into the page bitmap.
-                                    let annots = page.annotations_mut();
-                                    let mut i = annots.len();
-                                    while i > 0 {
-                                        i -= 1;
-                                        if let Ok(annot) = annots.get(i) {
-                                            if matches!(
-                                                annot.annotation_type(),
-                                                PdfPageAnnotationType::FreeText
-                                                    | PdfPageAnnotationType::Text
-                                                    | PdfPageAnnotationType::Popup
-                                            ) {
-                                                let _ = annots.delete_annotation(annot);
-                                            }
-                                        }
-                                    }
+                                    strip_overlay_annotations(&mut page);
 
                                     let target_w = render_cmd.width_px.clamp(32, 6144) as i32;
                                     let rotation_setting = match render_cmd.rotation % 360 {
@@ -616,12 +622,12 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
                 }
                 Command::SyncAnnotations {
                     doc_id,
+                    pages,
                     highlights,
-                    text_boxes: _,
                 } => {
-                    // Rewriting a page drops what is on it, so read unscanned pages first.
                     if let Some(doc) = documents.get(&doc_id) {
-                        for page_idx in highlights.iter().map(|h| h.page).collect::<HashSet<_>>() {
+                        // Rewriting a page drops what is on it, so read unscanned pages first.
+                        for &page_idx in &pages {
                             if let Ok(mut page) = doc.pages().get(page_idx as i32) {
                                 read_page_if_unscanned(
                                     &mut page,
@@ -634,29 +640,16 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
                                 );
                             }
                         }
-                    }
-
-                    let fh: Vec<Highlight> = highlights
-                        .iter()
-                        .filter(|h| !h.points.is_empty())
-                        .cloned()
-                        .collect();
-                    doc_freehand_highlights.insert(doc_id, fh);
-
-                    if let Some(doc) = documents.get(&doc_id) {
-                        let mut target_pages =
-                            doc_annotated_pages.remove(&doc_id).unwrap_or_default();
-                        for hl in &highlights {
-                            target_pages.insert(hl.page);
-                        }
                         let _ = apply_annotations_to_doc_on_pages(
                             doc,
                             &highlights,
                             &[],
-                            target_pages.iter().copied(),
+                            pages.iter().copied(),
                         );
-                        let new_pages: HashSet<usize> = highlights.iter().map(|h| h.page).collect();
-                        doc_annotated_pages.insert(doc_id, new_pages);
+                        let freehand = doc_freehand_highlights.entry(doc_id).or_default();
+                        freehand.retain(|h| !pages.contains(&h.page));
+                        freehand.extend(highlights.into_iter().filter(|h| !h.points.is_empty()));
+                        doc_annotated_pages.entry(doc_id).or_default().extend(pages);
                     }
                 }
                 Command::SaveDoc {
@@ -681,7 +674,7 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
                             target_pages.iter().copied(),
                         ) {
                             Ok(_) => {
-                                let save_res = doc.save_to_bytes();
+                                let save_res = save_pdf_atomically(doc, &path);
                                 // Keep in-memory document clean of FreeText annotations so PDFium won't render black boxes
                                 let _ = apply_annotations_to_doc_on_pages(
                                     doc,
@@ -695,25 +688,14 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
                                     .chain(text_boxes.iter().map(|t| t.page))
                                     .collect();
                                 doc_annotated_pages.insert(doc_id, new_pages);
-                                match save_res {
-                                    Ok(bytes) => {
-                                        let error = write_pdf_atomically(&path, &bytes)
-                                            .err()
-                                            .map(|err| format!("Failed to write PDF: {err}"));
-                                        let _ = tx_evt.send(Event::Saved {
-                                            doc_id,
-                                            success: error.is_none(),
-                                            error,
-                                        });
-                                    }
-                                    Err(err) => {
-                                        let _ = tx_evt.send(Event::Saved {
-                                            doc_id,
-                                            success: false,
-                                            error: Some(format!("Failed to serialize PDF: {err}")),
-                                        });
-                                    }
-                                }
+                                let error = save_res
+                                    .err()
+                                    .map(|err| format!("Failed to write PDF: {err}"));
+                                let _ = tx_evt.send(Event::Saved {
+                                    doc_id,
+                                    success: error.is_none(),
+                                    error,
+                                });
                             }
                             Err(err) => {
                                 let _ = apply_annotations_to_doc_on_pages(
@@ -738,6 +720,7 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
                     }
                     ctx.request_repaint();
                 }
+                Command::Thumbnail { .. } => {} // moved to `thumbnails` above
                 Command::Shutdown => break,
             }
         } else if let Some(ref mut search) = active_search {
@@ -809,6 +792,10 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
                 let _ = tx_evt.send(Event::AnnotationsReady { doc_id });
                 ctx.request_repaint();
             }
+        } else if let Some((key, path)) = thumbnails.pop_front() {
+            let image = pdfium_opt.and_then(|pdfium| render_thumbnail(pdfium, &path));
+            let _ = tx_evt.send(Event::ThumbnailReady { key, image });
+            ctx.request_repaint();
         }
     }
 }
@@ -869,20 +856,59 @@ fn publish_found_annotations(
     });
 }
 
-/// Replaces `path` with `bytes` so that a failure or crash at any point leaves the original intact.
-fn write_pdf_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Removes external FreeText, Text notes and Popup annotations from the in-memory page so PDFium
+/// never rasterizes solid background blocks into the bitmap. Text boxes are drawn by the UI.
+fn strip_overlay_annotations(page: &mut PdfPage) {
+    let annots = page.annotations_mut();
+    let mut i = annots.len();
+    while i > 0 {
+        i -= 1;
+        if let Ok(annot) = annots.get(i) {
+            if matches!(
+                annot.annotation_type(),
+                PdfPageAnnotationType::FreeText
+                    | PdfPageAnnotationType::Text
+                    | PdfPageAnnotationType::Popup
+            ) {
+                let _ = annots.delete_annotation(annot);
+            }
+        }
+    }
+}
+
+/// Renders a small preview of a file's first page, using its own short-lived document handle.
+fn render_thumbnail(pdfium: &Pdfium, path: &Path) -> Option<ThumbnailImage> {
+    const THUMBNAIL_WIDTH: i32 = 200;
+    let doc = pdfium.load_pdf_from_file(path, None).ok()?;
+    let mut page = doc.pages().get(0).ok()?;
+    strip_overlay_annotations(&mut page);
+    let config = PdfRenderConfig::new()
+        .set_target_width(THUMBNAIL_WIDTH)
+        .set_maximum_height(THUMBNAIL_WIDTH * 2);
+    let bitmap = page.render_with_config(&config).ok()?;
+    Some(ThumbnailImage {
+        size: [bitmap.width() as usize, bitmap.height() as usize],
+        rgba: bitmap.as_rgba_bytes(),
+    })
+}
+
+/// Writes the document over `path` so that a failure or crash at any point leaves the original
+/// intact. The PDF is streamed to a temporary file instead of being built in memory.
+fn save_pdf_atomically(doc: &PdfDocument, path: &Path) -> Result<(), String> {
     // Write through symlinks instead of replacing the link itself.
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let tmp_path = target.with_extension("pdf.tmp_pdfview");
     let result = (|| {
-        let mut file = std::fs::File::create(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+        let file = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
+        doc.save_to_writer(&mut writer).map_err(|e| e.to_string())?;
+        let file = writer.into_inner().map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
         if let Ok(meta) = std::fs::metadata(&target) {
             // Best effort: some filesystems do not support permissions.
             let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
         }
-        std::fs::rename(&tmp_path, &target)
+        std::fs::rename(&tmp_path, &target).map_err(|e| e.to_string())
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
@@ -2886,6 +2912,7 @@ pub(crate) mod tests {
             .send(Command::Open {
                 doc_id,
                 path: path.clone(),
+                password: None,
             })
             .unwrap();
 
@@ -3411,6 +3438,7 @@ pub(crate) mod tests {
                 .send(Command::Open {
                     doc_id,
                     path: temp_path.clone(),
+                    password: None,
                 })
                 .unwrap();
 
@@ -3456,6 +3484,7 @@ pub(crate) mod tests {
             .send(Command::Open {
                 doc_id,
                 path: path.clone(),
+                password: None,
             })
             .unwrap();
 
@@ -3527,6 +3556,7 @@ pub(crate) mod tests {
             .send(Command::Open {
                 doc_id,
                 path: corrupt_path.clone(),
+                password: None,
             })
             .unwrap();
 
@@ -3554,6 +3584,7 @@ pub(crate) mod tests {
                 .send(Command::Open {
                     doc_id: 778,
                     path: valid_path,
+                    password: None,
                 })
                 .unwrap();
             let evt2 = rx_evt
@@ -3586,6 +3617,7 @@ pub(crate) mod tests {
             .send(Command::Open {
                 doc_id,
                 path: path.clone(),
+                password: None,
             })
             .unwrap();
 
@@ -3771,6 +3803,7 @@ pub(crate) mod tests {
             .send(Command::Open {
                 doc_id,
                 path: path.clone(),
+                password: None,
             })
             .unwrap();
 
@@ -3820,6 +3853,7 @@ pub(crate) mod tests {
             .send(Command::Open {
                 doc_id,
                 path: path.clone(),
+                password: None,
             })
             .unwrap();
 
@@ -3991,6 +4025,7 @@ pub(crate) mod tests {
             tx.send(Command::Open {
                 doc_id,
                 path: pdf.0.clone(),
+                password: None,
             })
             .unwrap();
         }
@@ -4012,6 +4047,7 @@ pub(crate) mod tests {
         tx.send(Command::Open {
             doc_id: 1,
             path: pdf.0.clone(),
+            password: None,
         })
         .unwrap();
         // Queued right behind Open, so it runs before the background scan gets a turn.
@@ -4047,6 +4083,7 @@ pub(crate) mod tests {
         tx.send(Command::Open {
             doc_id: 1,
             path: pdf.0.clone(),
+            password: None,
         })
         .unwrap();
         assert_eq!(collect_annotations(&rx)[&1].0.len(), 2);
@@ -4054,8 +4091,8 @@ pub(crate) mod tests {
         // The user erases both highlights, so the UI's list is now empty.
         tx.send(Command::SyncAnnotations {
             doc_id: 1,
+            pages: vec![0, LATE_PAGE],
             highlights: Vec::new(),
-            text_boxes: Vec::new(),
         })
         .unwrap();
         let (ok, err) = save_and_wait(&tx, &rx, 1, &pdf.0, Vec::new(), Vec::new());
@@ -4074,6 +4111,7 @@ pub(crate) mod tests {
         tx.send(Command::Open {
             doc_id: 1,
             path: pdf.0.clone(),
+            password: None,
         })
         .unwrap();
         let (ok, err) = save_and_wait(&tx, &rx, 1, &missing_dir, Vec::new(), Vec::new());
@@ -4098,6 +4136,7 @@ pub(crate) mod tests {
         tx.send(Command::Open {
             doc_id: 1,
             path: pdf.0.clone(),
+            password: None,
         })
         .unwrap();
         // A highlight dragged onto a page the scan has not reached yet.
@@ -4105,8 +4144,8 @@ pub(crate) mod tests {
         added.rects = vec![CanonicalRect::new(72.0, 500.0, 200.0, 520.0)];
         tx.send(Command::SyncAnnotations {
             doc_id: 1,
+            pages: vec![LATE_PAGE],
             highlights: vec![added],
-            text_boxes: Vec::new(),
         })
         .unwrap();
 
@@ -4119,5 +4158,123 @@ pub(crate) mod tests {
         );
         assert!((highlights[0].rects[0].min_y - 100.0).abs() < 1.0);
         assert_eq!(text_boxes.len(), 1);
+    }
+
+    fn open_and_wait(
+        tx: &Sender<Command>,
+        rx: &Receiver<Event>,
+        path: &std::path::Path,
+        password: Option<&str>,
+    ) -> Event {
+        tx.send(Command::Open {
+            doc_id: 1,
+            path: path.to_path_buf(),
+            password: password.map(str::to_string),
+        })
+        .unwrap();
+        loop {
+            let evt = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("event");
+            if !matches!(evt, Event::PdfiumReady) {
+                return evt;
+            }
+        }
+    }
+
+    #[test]
+    fn test_password_protected_pdf_opens_and_stays_protected_after_saving() {
+        let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let pdf = TempPdf(
+            std::env::temp_dir().join(format!("verso_encrypted_{}.pdf", std::process::id())),
+        );
+        std::fs::copy("fixtures/encrypted.pdf", &pdf.0).unwrap();
+
+        let (tx, rx) = start_worker(egui::Context::default());
+        for wrong in [None, Some("nope")] {
+            assert!(matches!(
+                open_and_wait(&tx, &rx, &pdf.0, wrong),
+                Event::PasswordRequired { doc_id: 1 }
+            ));
+        }
+        assert!(matches!(
+            open_and_wait(&tx, &rx, &pdf.0, Some("letmein")),
+            Event::Opened { page_count: 1, .. }
+        ));
+        let (ok, err) = save_and_wait(&tx, &rx, 1, &pdf.0, vec![sample_highlight(0)], Vec::new());
+        tx.send(Command::Shutdown).unwrap();
+        assert!(ok, "{err:?}");
+
+        let pdfium = bind_pdfium().unwrap();
+        assert!(pdfium.load_pdf_from_file(&pdf.0, None).is_err());
+        let saved = pdfium
+            .load_pdf_from_file(&pdf.0, Some("letmein"))
+            .expect("reopen with password");
+        assert_eq!(extract_annotations_from_doc(&saved).0.len(), 1);
+        assert!(saved
+            .pages()
+            .get(0)
+            .unwrap()
+            .text()
+            .unwrap()
+            .all()
+            .contains("Secret"));
+    }
+
+    #[test]
+    fn test_sync_only_rewrites_listed_pages() {
+        let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let pdf = annotated_pdf(
+            "partial_sync",
+            &[sample_highlight(3), sample_highlight(LATE_PAGE)],
+            &[],
+        );
+        let (tx, rx) = start_worker(egui::Context::default());
+        tx.send(Command::Open {
+            doc_id: 1,
+            path: pdf.0.clone(),
+            password: None,
+        })
+        .unwrap();
+        collect_annotations(&rx);
+        // Erase page 3 only. The other page is not mentioned, so it must keep its highlight.
+        tx.send(Command::SyncAnnotations {
+            doc_id: 1,
+            pages: vec![3],
+            highlights: Vec::new(),
+        })
+        .unwrap();
+        let hl = vec![sample_highlight(LATE_PAGE)];
+        let (ok, err) = save_and_wait(&tx, &rx, 1, &pdf.0, hl, Vec::new());
+        tx.send(Command::Shutdown).unwrap();
+        assert!(ok, "{err:?}");
+        let pages: Vec<usize> = read_annotations(&pdf.0).0.iter().map(|h| h.page).collect();
+        assert_eq!(pages, [LATE_PAGE]);
+    }
+
+    #[test]
+    fn test_thumbnails_rendered_or_reported_unavailable() {
+        let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = start_worker(egui::Context::default());
+        for path in ["fixtures/MLE.pdf", "fixtures/encrypted.pdf", "missing.pdf"] {
+            tx.send(Command::Thumbnail {
+                key: path.to_string(),
+                path: path.into(),
+            })
+            .unwrap();
+        }
+        let mut results = Vec::new();
+        while results.len() < 3 {
+            if let Event::ThumbnailReady { image, .. } =
+                rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+            {
+                results.push(image);
+            }
+        }
+        tx.send(Command::Shutdown).unwrap();
+        let first = results[0].as_ref().expect("preview of MLE.pdf");
+        assert_eq!(first.size[0], 200);
+        assert_eq!(first.rgba.len(), first.size[0] * first.size[1] * 4);
+        assert!(results[1].is_none() && results[2].is_none());
     }
 }

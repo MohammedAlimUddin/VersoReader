@@ -186,14 +186,17 @@ To completely remove VersoReader from your desktop menus and system:
     ./uninstall.sh
 
 Shortcuts:
-- Ctrl+O / Ctrl+L : Open file / focus path bar
+- Ctrl+O          : Open one or more files
+- Ctrl+L          : Show path bar
 - Ctrl+T / Ctrl+W : New tab / Close tab
 - Ctrl+Tab        : Switch tabs
 - Ctrl+Scroll     : Zoom around cursor (10% - 800%)
 - Trackpad Pinch  : Smooth native pinch-to-zoom
 - Ctrl+0          : Fit to page width
 - Ctrl+F          : Find text in document
+- Ctrl+R          : Rotate clockwise
 - H               : Toggle highlighter tool
+- P               : Toggle pen tool
 - T               : Toggle text box annotation tool
 - E               : Toggle eraser tool
 - Ctrl+S          : Save document with embedded annotations

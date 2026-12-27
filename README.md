@@ -9,6 +9,8 @@
 ## Highlights
 
 - **Blazing Fast & Low Memory**: Cold start to first painted page in **<280 ms**; opens 500+ page books with **~100 MB RSS** (half the 200 MB budget).
+- **Recent Documents on New Tab**: Cards with first-page previews that reopen each PDF where you left off. Search, pin, or remove them.
+- **Password-Protected PDFs**: Asks for the password when needed. Saved copies stay protected.
 - **Edge-Style Tabbed Interface**: Client-Side Decorations (CSD) title bar, draggable header, collapsible path bar (`Ctrl+L`), and instant tabs (`Ctrl+T` / `Ctrl+W`).
 - **Native Touchpad Pinch-to-Zoom**: Fluid, continuous trackpad pinch zoom via Wayland pointer gestures (`zwp_pointer_gestures_v1`) without requiring the Ctrl key.
 - **Native ISO 32000 PDF Annotation Embedding**: Highlights, freehand ink, and multiline text boxes save directly into the PDF file (`/Highlight`, `/Ink`, `/FreeText`). Annotations appear natively when shared or opened in Microsoft Edge, Google Chrome, Evince, or Adobe Acrobat.
@@ -50,13 +52,18 @@ cd verso-reader
 ```
 This installs the binary to `~/.local/bin/verso-reader`, Pdfium to `~/.local/lib/pdfview/`, installs the desktop launcher, and registers file associations.
 
+### Update Notice
+
+At startup, Verso Reader asks GitHub for the latest version number and shows a notice if yours is older. It never installs anything by itself. To turn this off, open Preferences and clear **Tell me when a new version is available**.
+
 ---
 
 ## Keyboard & Mouse Shortcuts
 
 | Action | Shortcut |
 |---|---|
-| **Open File / Path Bar** | `Ctrl+O` / `Ctrl+L` |
+| **Open Files** (one or several) | `Ctrl+O` / drag and drop (X11 only) |
+| **Path Bar** | `Ctrl+L` |
 | **New Tab** | `Ctrl+T` |
 | **Close Tab** | `Ctrl+W` / Middle-Click on tab |
 | **Switch Tabs** | `Ctrl+Tab` (Next) / `Ctrl+Shift+Tab` (Prev) |
@@ -70,6 +77,7 @@ This installs the binary to `~/.local/bin/verso-reader`, Pdfium to `~/.local/lib
 | **Copy Selected Text** | `Ctrl+C` |
 | **Select All on Page** | `Ctrl+A` |
 | **Highlighter Tool** | `H` / Toolbar toggle |
+| **Pen Tool** | `P` / Toolbar toggle |
 | **Text Box Tool** | `T` / Toolbar toggle |
 | **Eraser Tool** | `E` / Toolbar toggle |
 | **Undo / Redo** | `Ctrl+Z` / `Ctrl+Y` |
@@ -106,7 +114,7 @@ bash scripts/pipeline.sh
 The pipeline automatically runs:
 1. `cargo fmt --check` (Style verification)
 2. `cargo clippy --all-targets -- -D warnings` (Strict linting)
-3. `cargo test` (128 automated unit, load, and stress tests)
+3. `cargo test` (142 automated unit, load, and stress tests)
 4. `cargo build --release` (LTO-optimized release compilation)
 5. `scripts/package.sh` (Packages `dist/verso-reader-linux-x86_64.tar.gz` and SHA256 checksum)
 

@@ -157,6 +157,39 @@ fn hit_test_resize_handle(
     (can_pt.x - right).abs() <= tol && can_pt.y >= pos[1] - 4.0 && can_pt.y <= pos[1] + height + 4.0
 }
 
+/// Tests whether the pointer is on a text box as the user sees it: the drawn text, or the whole
+/// outlined box while it is selected.
+fn pointer_on_text_box(
+    ui: &egui::Ui,
+    tb: &TextBox,
+    transform: &PageTransform,
+    zoom: f32,
+    selected: Option<u64>,
+    pos: egui::Pos2,
+) -> bool {
+    let font_px = (tb.font_size * zoom * PageTransform::DPI_SCALE).max(4.0);
+    let box_w = (tb.width * zoom * PageTransform::DPI_SCALE).max(40.0);
+    let color = Color32::from_rgb(tb.color.r, tb.color.g, tb.color.b);
+    let galley = ui.fonts(|f| {
+        f.layout(
+            tb.text.clone(),
+            egui::FontId::proportional(font_px),
+            color,
+            box_w,
+        )
+    });
+    let height = (galley.size().y + 4.0).max(font_px * 1.3);
+    let width = if selected == Some(tb.id) {
+        box_w
+    } else {
+        galley.size().x
+    };
+    let origin = transform.canonical_to_screen(pos2(tb.pos[0], tb.pos[1]));
+    Rect::from_min_size(origin, vec2(width, height))
+        .expand(3.0)
+        .contains(pos)
+}
+
 /// Helper to commit active text box editing. Returns true if annotations were modified.
 fn commit_active_text_box(
     editing: &mut Option<EditingTextBox>,
@@ -669,7 +702,15 @@ pub fn render_viewer(
                                     cursor_handled = true;
                                     let can_pt = info.transform.screen_to_canonical(pos);
                                     if annotations.text_boxes.iter().any(|tb| {
-                                        tb.page == info.page && tb.contains_canonical_point(can_pt)
+                                        tb.page == info.page
+                                            && pointer_on_text_box(
+                                                ui,
+                                                tb,
+                                                &info.transform,
+                                                zoom,
+                                                *selected_text_box_id,
+                                                pos,
+                                            )
                                     }) {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                                         break;
@@ -751,9 +792,16 @@ pub fn render_viewer(
                     if is_double_click && can_edit {
                         for info in &visible_info {
                             if info.screen_rect.contains(pos) {
-                                let can_pt = info.transform.screen_to_canonical(pos);
                                 if let Some(tb) = annotations.text_boxes.iter().find(|tb| {
-                                    tb.page == info.page && tb.contains_canonical_point(can_pt)
+                                    tb.page == info.page
+                                        && pointer_on_text_box(
+                                            ui,
+                                            tb,
+                                            &info.transform,
+                                            zoom,
+                                            *selected_text_box_id,
+                                            pos,
+                                        )
                                 }) {
                                     double_clicked_tb = Some(tb.clone());
                                     break;
@@ -892,9 +940,16 @@ pub fn render_viewer(
                             let mut hit_tb = None;
                             for info in &visible_info {
                                 if can_edit && info.screen_rect.contains(pos) {
-                                    let can_pt = info.transform.screen_to_canonical(pos);
                                     if let Some(tb) = annotations.text_boxes.iter().find(|tb| {
-                                        tb.page == info.page && tb.contains_canonical_point(can_pt)
+                                        tb.page == info.page
+                                            && pointer_on_text_box(
+                                                ui,
+                                                tb,
+                                                &info.transform,
+                                                zoom,
+                                                *selected_text_box_id,
+                                                pos,
+                                            )
                                     }) {
                                         hit_tb = Some((tb.id, tb.pos));
                                         break;

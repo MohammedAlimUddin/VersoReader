@@ -5,3 +5,4 @@ pub mod wayland;
 pub mod ipc;
 
 pub mod dialog;
+pub mod update;

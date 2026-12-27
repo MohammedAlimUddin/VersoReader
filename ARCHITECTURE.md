@@ -34,13 +34,14 @@ Pdfium is strictly single-threaded. Per design rule:
 
 ### Channel Protocol
 * **UI → Worker (`Command`)**:
-  * `Open { doc_id, path }`: Stream-loads PDF via `load_pdf_from_file` and returns page count and canonical page dimensions.
+  * `Open { doc_id, path, password }`: Stream-loads PDF via `load_pdf_from_file` and returns page count and canonical page dimensions, or `PasswordRequired`.
+  * `Thumbnail { key, path }`: Renders a 200 px first-page preview for the New Tab page. Runs only when the worker has nothing else to do.
   * `Close { doc_id }`: Drops document handle.
   * `Render { doc_id, page, width_px, rotation, generation, priority }`: Renders page bitmap.
   * `Outline { doc_id }`: Fetches bookmark/outline hierarchy.
   * `PageText { doc_id, page }`: Extracts character bounding boxes in canonical coordinates.
   * `Search { doc_id, query_id, query }`: Chunked per-page text search.
-  * `SyncAnnotations { doc_id, highlights }`: Synchronizes in-memory `/Highlight` and `/Ink` annotations onto worker's document handle.
+  * `SyncAnnotations { doc_id, pages, highlights }`: Rewrites `/Highlight` and `/Ink` annotations on the listed pages only.
   * `SaveDoc { doc_id, path, highlights }`: Embeds ISO 32000 `/Highlight` & `/Ink` annotations and atomically saves PDF via temporary file + rename.
   * `Export { ... }`: Exports annotated PDF.
   * `Shutdown`: Exits worker loop cleanly.
@@ -48,6 +49,7 @@ Pdfium is strictly single-threaded. Per design rule:
 * **Worker → UI (`Event`)**:
   * `PdfiumReady` / `PdfiumError(String)`
   * `Opened { doc_id, page_count, page_sizes, annotations }`
+  * `PasswordRequired { doc_id }` / `ThumbnailReady { key, image }`
   * `Rendered { doc_id, page, width_px, rotation, generation, image }`
   * `OutlineResult { doc_id, items }`
   * `PageTextResult { doc_id, page, chars, lines }`
@@ -91,7 +93,7 @@ If all fail, the worker sends `Event::PdfiumError` with the exact searched paths
 * **Sharp Rendering & GPU Fallbacks**: Visible pages are requested at exact device pixel resolution (`sharp_width`) with top priority (`priority: 1`), rendering in ~30ms directly from PDFium without initial low-res blurriness. During active zooming or annotation updates, existing cached textures serve as GPU-filtered bilinear fallbacks until the new sharp texture finishes rendering, preventing white flashes or blur lockups.
 * **Worker Command Scheduling**: The background worker thread prunes stale generation requests upon receiving new zoom/scroll commands and prioritizes visible page renders before prefetch tasks.
 * **Texture Limits**: Maximum texture side is capped at 6144 px.
-* **LRU Cache (`cache.rs`)**: Keyed by `(doc_id, page, width_px, rotation)` with a hard **150 MB** memory cap and generation tracking (`CachedTexture.generation`). When an annotation is added/erased or zoom changes, generation is bumped and the previous texture is painted as a seamless fallback while PDFium generates the new texture with native `FXDIB_BLEND_MULTIPLY` blending. Switching tabs drops the inactive tab's textures from the cache while retaining the worker's document handle; closing a tab sends `Command::Close` and immediately purges all associated textures.
+* **LRU Cache (`cache.rs`)**: Keyed by `(doc_id, page, width_px, rotation)` with a hard **150 MB** memory cap and generation tracking (`CachedTexture.generation`). When an annotation is added/erased or zoom changes, generation is bumped and the previous texture is painted as a seamless fallback while PDFium generates the new texture with native `FXDIB_BLEND_MULTIPLY` blending. Inactive tabs keep their textures within the same cap, and `carry_forward` keeps unchanged pages valid across edits and tab switches; closing a tab sends `Command::Close` and immediately purges all associated textures.
 
 ---
 
@@ -112,11 +114,14 @@ src/
     transform.rs   Canonical <-> screen coordinate transforms (PageTransform)
   platform/
     mod.rs         Platform-specific abstractions
+    dialog.rs      Native file chooser (one or several files)
+    update.rs      Background check for a newer GitHub release (can be turned off)
     ipc.rs         Single-instance Unix domain socket IPC listener and client
     wayland.rs     Native Wayland touchpad pinch gesture listener (zwp_pointer_gestures_v1)
   ui/
     mod.rs         UI components export
     tabbar.rs      Document tabs and Settings tab navigation
+    recents.rs     New Tab page: recent documents, previews, search, pins
     pathbar.rs     Collapsible path input and open bar
     toolbar.rs     Page controls, zoom, rotation, tools, settings
     sidebar_toc.rs Table of contents outline tree
@@ -134,7 +139,7 @@ PROGRESS.md        Milestone checklist and verification status
 ## 7. Single-Instance IPC Architecture (`src/platform/ipc.rs`)
 * **Socket Path**: Unix domain socket at `$XDG_RUNTIME_DIR/verso-reader.sock` (fallback: `/tmp/verso-reader-<uid>.sock`).
 * **CLI Interception**: On launch, `main.rs` inspects whether an IPC socket is actively listening:
-  - If a file path is provided: sends `OPEN <canonical_path>`.
+  - If file paths are provided: sends `OPEN <canonical_path>` for each.
   - If no path is provided: sends `FOCUS`.
   - If the socket responds with `OK`, the secondary process exits immediately (`0`), handing off the request to the active instance.
   - If `ConnectionRefused` occurs, the stale socket file is unlinked automatically, allowing the current process to claim server ownership.
@@ -163,7 +168,7 @@ PROGRESS.md        Milestone checklist and verification status
 ## 9. Annotation Storage & Lifecycle
 * **Storage Invariant**: Annotations (`Highlight`, `TextBox`) are stored strictly in canonical coordinates (points, unrotated, origin top-left).
 * **Storage Path**: Persisted as JSON in `~/.local/share/pdfview/annotations/<blake3(abs path + file size)>.json`.
-* **Direct PDF Embedding (`Ctrl+S`)**: Native ISO 32000 `/Highlight`, `/Ink`, and `/FreeText` annotations are embedded directly into the document using an atomic temporary-file-and-rename pipeline, enabling seamless viewing across Microsoft Edge, Chrome, and Adobe Acrobat.
+* **Direct PDF Embedding (`Ctrl+S`)**: Native ISO 32000 `/Highlight`, `/Ink`, and `/FreeText` annotations are embedded directly into the document using an atomic temporary-file-and-rename pipeline that streams to disk instead of building the whole file in memory, enabling seamless viewing across Microsoft Edge, Chrome, and Adobe Acrobat.
 * **Document Persistence & Lifecycle**:
   - When opening a document, annotations are extracted directly from the PDF file (`extract_annotations_from_doc`).
   - The worker reads each document's pages in the background and sends `AnnotationsReady` when done. It never rewrites a page before reading it, and a save requested earlier waits for that event.
@@ -194,7 +199,7 @@ PROGRESS.md        Milestone checklist and verification status
 ## 11. Dormant Tab Memory Optimization
 * **Inactivity Tracking**:
   - Each `PdfTab` tracks `last_accessed: Instant` and `is_dormant: bool`.
-  - The UI check loop (`check_dormant_tabs`) monitors background tabs. Any tab inactive for $> 5\text{ minutes}$ ($300\text{ seconds}$) is transitioned to dormant state, unless it has unsaved changes or a save in progress.
+  - The UI check loop (`check_dormant_tabs`) monitors background tabs. Any tab inactive for $> 5\text{ minutes}$ ($300\text{ seconds}$) is transitioned to dormant state, unless it has unsaved changes or a save in progress. When less than 10% of system memory is available, the limit drops to 10 seconds. Choosing "never" turns both off.
 * **Three-Tier Resource Deallocation**:
   1. **OpenGL Texture Cache**: Purges all GPU texture handles (`cache.clear_doc(doc_id)`).
   2. **Page Text Cache**: Drops extracted character bounding boxes (`text_cache.clear_doc(doc_id)`).

@@ -1581,3 +1581,25 @@
   - [ ] Edit and save three annotated PDFs opened together, then check them in another viewer.
   - [ ] Detach a tab with unsaved strokes: they show in the new window and closing asks to save.
   - [ ] Save a PDF in a read-only folder: the error appears and the tab stays open.
+
+---
+
+## v2.3.0 — Recent Documents, Password PDFs & Lower Memory Use
+- **Status:** Completed
+- **Done:**
+  1. New Tab shows recent documents with first-page previews, search, pin and remove (`src/ui/recents.rs`).
+  2. Tabs keep their rendered pages when switching, within the 150 MB cache cap.
+  3. An annotation edit rewrites only the pages it changed.
+  4. Several files can be opened at once from the file chooser, command line, or by drag and drop (#18).
+  5. The text box cursor and clicks match the drawn text (#19).
+  6. Password-protected PDFs open after asking, and stay protected when saved.
+  7. `Ctrl+O`, `Ctrl+R` and `H` work as documented.
+  8. A notice appears when a newer release exists. It can be turned off in Preferences.
+  9. Saving streams to disk. Background tabs sleep sooner when memory is low.
+  10. Closing an earlier tab no longer changes the active document.
+- **Tests:** 142 passing.
+- **Known limitation:** drag and drop needs X11; winit 0.30 does not support it on Wayland.
+- **Manual Verification Checklist:**
+  - [x] New Tab cards, previews, password screen and opening several files, in a headless GNOME session.
+  - [ ] Pin, remove and search recent documents with the mouse and keyboard.
+  - [ ] Edit and save a password-protected PDF, then open it in another viewer.

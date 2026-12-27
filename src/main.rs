@@ -11,7 +11,7 @@ use app::PdfViewApp;
 
 fn main() -> eframe::Result<()> {
     // Accept optional CLI arguments:
-    // e.g. "verso-reader path/to/file.pdf" opens that file on start,
+    // e.g. "verso-reader a.pdf b.pdf" opens those files in tabs on start,
     // or "--new-window path/to/file.pdf" to open in a new standalone window bypassing IPC.
     let args: Vec<String> = std::env::args().collect();
     if args.iter().skip(1).any(|a| a == "--version") {
@@ -19,19 +19,31 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     let is_new_window = args.iter().any(|a| a == "--new-window");
-    let initial_path = args.iter().skip(1).find(|a| *a != "--new-window").cloned();
+    let mut initial_paths: Vec<String> = args
+        .into_iter()
+        .skip(1)
+        .filter(|a| a != "--new-window")
+        .collect();
 
     #[cfg(unix)]
     {
         if !is_new_window {
-            if let Some(ref arg) = initial_path {
-                let path_to_open = ui::pathbar::parse_pdf_path(arg)
-                    .unwrap_or_else(|_| std::path::PathBuf::from(arg));
-                if platform::ipc::try_send_open(&path_to_open) {
+            if initial_paths.is_empty() {
+                if platform::ipc::try_send_focus() {
                     return Ok(());
                 }
-            } else if platform::ipc::try_send_focus() {
-                return Ok(());
+            } else {
+                // Hand every file to the running instance; keep any it did not take
+                initial_paths.retain(|arg| {
+                    let path = ui::pathbar::parse_pdf_path(arg)
+                        .unwrap_or_else(|_| std::path::PathBuf::from(arg));
+                    // The other process has its own working directory
+                    let path = std::fs::canonicalize(&path).unwrap_or(path);
+                    !platform::ipc::try_send_open(&path)
+                });
+                if initial_paths.is_empty() {
+                    return Ok(());
+                }
             }
         }
     }
@@ -59,7 +71,7 @@ fn main() -> eframe::Result<()> {
         native_options,
         Box::new(move |cc| {
             setup_custom_fonts(&cc.egui_ctx);
-            Ok(Box::new(PdfViewApp::new(cc, initial_path)))
+            Ok(Box::new(PdfViewApp::new(cc, initial_paths)))
         }),
     )
 }

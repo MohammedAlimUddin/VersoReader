@@ -384,11 +384,22 @@ impl TextSelection {
     }
 }
 
+/// Small RGBA preview image.
+#[derive(Debug, Clone)]
+pub struct ThumbnailImage {
+    pub size: [usize; 2],
+    pub rgba: Vec<u8>,
+}
+
 /// Commands sent from the UI thread to the worker thread.
 #[derive(Debug, Clone)]
 pub enum Command {
     /// Open a PDF file from disk.
-    Open { doc_id: DocId, path: PathBuf },
+    Open {
+        doc_id: DocId,
+        path: PathBuf,
+        password: Option<String>,
+    },
     /// Close an open document handle.
     #[allow(dead_code)]
     Close { doc_id: DocId },
@@ -414,13 +425,14 @@ pub enum Command {
         query_id: u64,
         query: String,
     },
-    /// Synchronize all annotations on the document for native PDFium rendering.
+    /// Replace the highlights and ink on `pages` with `highlights`, leaving other pages alone.
     SyncAnnotations {
         doc_id: DocId,
+        pages: Vec<usize>,
         highlights: Vec<crate::annotations::Highlight>,
-        #[allow(dead_code)]
-        text_boxes: Vec<crate::annotations::TextBox>,
     },
+    /// Render a small first-page preview of a file that need not be open. Runs only when idle.
+    Thumbnail { key: String, path: PathBuf },
     /// Save the document with embedded annotations directly to the PDF file on disk.
     SaveDoc {
         doc_id: DocId,
@@ -450,6 +462,13 @@ pub enum Event {
     },
     /// Opening a document failed.
     OpenError { doc_id: DocId, error: String },
+    /// The document is encrypted and no password, or a wrong one, was given.
+    PasswordRequired { doc_id: DocId },
+    /// First-page preview, or `None` if the file cannot be previewed.
+    ThumbnailReady {
+        key: String,
+        image: Option<ThumbnailImage>,
+    },
     /// Page rendering succeeded.
     Rendered(RenderResult),
     /// Page rendering failed.

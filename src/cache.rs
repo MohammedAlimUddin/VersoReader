@@ -130,6 +130,25 @@ impl TextureCache {
         self.evict_to_cap();
     }
 
+    /// Marks a document's textures as current for `new_generation` if they were current at `since`,
+    /// except those of `changed_pages`, whose content must be rendered again.
+    pub fn carry_forward(
+        &mut self,
+        doc_id: DocId,
+        since: u64,
+        new_generation: u64,
+        changed_pages: &[usize],
+    ) {
+        for (key, entry) in self.cache.iter_mut() {
+            if key.doc_id == doc_id
+                && entry.generation >= since
+                && !changed_pages.contains(&key.page)
+            {
+                entry.generation = new_generation;
+            }
+        }
+    }
+
     /// Drops all cached textures for a given document.
     #[allow(dead_code)]
     pub fn clear_doc(&mut self, doc_id: DocId) {
@@ -423,5 +442,27 @@ mod tests {
         assert_eq!(cache.max_bytes(), 50_000);
         cache.set_max_bytes(100_000);
         assert_eq!(cache.max_bytes(), 100_000);
+    }
+
+    #[test]
+    fn test_carry_forward_skips_changed_and_stale_pages() {
+        let ctx = egui::Context::default();
+        let mut cache = TextureCache::default();
+        let key = |page| TextureKey {
+            doc_id: 1,
+            page,
+            width_px: 1,
+            rotation: 0,
+        };
+        for (page, generation) in [(0, 5), (1, 5), (2, 4)] {
+            let image = egui::ColorImage::new([1, 1], egui::Color32::WHITE);
+            let texture = ctx.load_texture("t", image, egui::TextureOptions::LINEAR);
+            cache.insert(key(page), texture, 1, 1, 4, generation);
+        }
+        cache.carry_forward(1, 5, 6, &[1]);
+        let generations: Vec<u64> = (0..3)
+            .map(|p| cache.get_entry(&key(p)).unwrap().1)
+            .collect();
+        assert_eq!(generations, [6, 5, 4]);
     }
 }

@@ -1,6 +1,7 @@
 pub mod findbar;
 pub mod icons;
 pub mod pathbar;
+pub mod recents;
 pub mod settings_tab;
 pub mod sidebar_toc;
 pub mod tabbar;
