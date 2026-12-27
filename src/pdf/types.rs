@@ -218,8 +218,8 @@ impl PageTextData {
             if sel_start <= sel_end && sel_start < self.chars.len() && sel_end < self.chars.len() {
                 let mut min_x = f32::MAX;
                 let mut max_x = f32::MIN;
-                for i in sel_start..=sel_end {
-                    let r = &self.chars[i].rect;
+                for c in &self.chars[sel_start..=sel_end] {
+                    let r = &c.rect;
                     if r.max_x > r.min_x {
                         min_x = min_x.min(r.min_x);
                         max_x = max_x.max(r.max_x);
@@ -278,8 +278,7 @@ impl PageTextData {
         let mut text = String::new();
         let mut last_line_idx = None;
 
-        for i in sel_start..=sel_end {
-            let c = &self.chars[i];
+        for c in &self.chars[sel_start..=sel_end] {
             if let Some(last_line) = last_line_idx {
                 if c.line_idx != last_line && !text.ends_with('\n') {
                     text.push('\n');
