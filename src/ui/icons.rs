@@ -295,46 +295,37 @@ pub fn paint_highlighter(
     painter.add(egui::Shape::line(path2_pts, stroke));
 }
 
-/// Paints the Pen tool icon reflecting the active solid ink color (Lucide `pen-line`).
+/// Paints the Pen tool icon: a slanted pen whose tip is filled with the current ink color.
 pub fn paint_pen(painter: &Painter, rect: Rect, stroke_color: Color32, pen_color: Color32) {
-    let map = |x: f32, y: f32| -> Pos2 {
-        pos2(
-            rect.left() + (x / 24.0) * rect.width(),
-            rect.top() + (y / 24.0) * rect.height(),
-        )
-    };
+    // Points are given along the pen (from the tip) and across it, on a 24-unit canvas
+    let scale = rect.width().min(rect.height()) / 24.0;
+    let tip = rect.center() + vec2(-9.0, 9.0) * scale;
+    let axis = vec2(1.0, -1.0) * std::f32::consts::FRAC_1_SQRT_2 * scale;
+    let across = vec2(1.0, 1.0) * std::f32::consts::FRAC_1_SQRT_2 * scale;
+    let at = |along: f32, side: f32| tip + axis * along + across * side;
     let stroke = Stroke::new(1.4_f32, stroke_color);
 
-    // 1. Ink stroke drawn on paper beneath the pen (Lucide: M12 20h9)
-    painter.line_segment(
-        [map(12.0, 21.0), map(21.0, 21.0)],
-        Stroke::new(2.2_f32, pen_color),
-    );
-
-    // 2. Nib polygon filled with active ink color (tapered from collar (6, 15) and (9, 18) to tip at (3, 21))
-    let nib_pts = vec![map(3.0, 21.0), map(6.0, 15.0), map(9.0, 18.0)];
+    // Tip in the ink color, outlined so dark ink stays visible on a dark toolbar
     painter.add(egui::Shape::convex_polygon(
-        nib_pts.clone(),
+        vec![at(0.0, 0.0), at(10.5, -4.2), at(10.5, 4.2)],
         pen_color,
-        Stroke::NONE,
+        Stroke::new(1.1_f32, stroke_color),
     ));
-
-    // 3. Pen body path (barrel, rounded cap, and nib outline)
-    let body_pts = vec![
-        map(6.0, 15.0),
-        map(15.5, 5.5),
-        map(17.2, 3.8),
-        map(19.2, 5.8),
-        map(18.5, 8.5),
-        map(9.0, 18.0),
-        map(3.0, 21.0),
-        map(6.0, 15.0),
-    ];
-    painter.add(egui::Shape::line(body_pts, stroke));
-
-    // 4. Nib collar divider line
-    painter.line_segment([map(6.0, 15.0), map(9.0, 18.0)], stroke);
+    // Barrel with a rounded end
+    painter.add(egui::Shape::closed_line(
+        vec![
+            at(10.5, -4.2),
+            at(22.4, -4.2),
+            at(24.2, -3.0),
+            at(24.8, 0.0),
+            at(24.2, 3.0),
+            at(22.4, 4.2),
+            at(10.5, 4.2),
+        ],
+        stroke,
+    ));
 }
+
 /// Paints the Eraser icon (Lucide `eraser`).
 pub fn paint_eraser(painter: &Painter, rect: Rect, stroke_color: Color32, is_active: bool) {
     let map = |x: f32, y: f32| -> Pos2 {
@@ -587,6 +578,63 @@ pub fn paint_close(painter: &Painter, rect: Rect, stroke_color: Color32) {
         [pos2(c.x + half, c.y - half), pos2(c.x - half, c.y + half)],
         stroke,
     );
+}
+
+/// Round button that leaves fullscreen, shown over the page at the top of the screen.
+pub fn fullscreen_exit_button(ui: &mut Ui) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Exit full screen (Esc)");
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Exit full screen")
+    });
+    let c = rect.center();
+    let fill = if response.hovered() {
+        Color32::from_rgb(70, 70, 76)
+    } else {
+        Color32::from_rgb(40, 40, 44)
+    };
+    let painter = ui.painter();
+    painter.circle(
+        c,
+        22.0,
+        fill,
+        Stroke::new(1.0_f32, Color32::from_white_alpha(60)),
+    );
+    let stroke = Stroke::new(2.0_f32, Color32::WHITE);
+    let d = 7.0;
+    painter.line_segment([c - vec2(d, d), c + vec2(d, d)], stroke);
+    painter.line_segment([c + vec2(-d, d), c + vec2(d, -d)], stroke);
+    response
+}
+
+/// Paints a trash can, for deleting.
+pub fn paint_trash(painter: &Painter, rect: Rect, stroke_color: Color32) {
+    let c = rect.center();
+    let stroke = Stroke::new(1.4_f32, stroke_color);
+    painter.line_segment([c + vec2(-6.0, -4.5), c + vec2(6.0, -4.5)], stroke);
+    painter.add(egui::Shape::line(
+        vec![
+            c + vec2(-2.2, -4.5),
+            c + vec2(-2.2, -6.5),
+            c + vec2(2.2, -6.5),
+            c + vec2(2.2, -4.5),
+        ],
+        stroke,
+    ));
+    painter.add(egui::Shape::line(
+        vec![
+            c + vec2(-4.6, -4.5),
+            c + vec2(-4.0, 6.5),
+            c + vec2(4.0, 6.5),
+            c + vec2(4.6, -4.5),
+        ],
+        stroke,
+    ));
+    for x in [-1.5, 1.5] {
+        painter.line_segment([c + vec2(x, -1.5), c + vec2(x, 3.8)], stroke);
+    }
 }
 
 /// Paints the folder open icon (Lucide `folder-open`).
@@ -933,91 +981,6 @@ pub fn render_adobe_button(ui: &mut egui::Ui, text: &str, is_primary: bool) -> e
         AdobeButtonVariant::Secondary
     };
     render_adobe_button_variant(ui, text, variant)
-}
-
-/// Renders a modern, enlarged (22x22 pt) Adobe-style checkbox:
-/// Rounded corners, subtle outline in dark mode, vibrant accent blue fill with crisp checkmark when checked.
-pub fn render_adobe_checkbox(ui: &mut egui::Ui, value: &mut bool) -> egui::Response {
-    let size = vec2(22.0, 22.0);
-    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
-    response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-
-    if response.clicked() {
-        *value = !*value;
-        response.mark_changed();
-    }
-
-    let is_dark = ui.visuals().dark_mode;
-    let is_hovered = response.hovered();
-    let is_active = response.is_pointer_button_down_on();
-    let is_checked = *value;
-
-    let painter = ui.painter();
-    let radius = CornerRadius::same(5);
-
-    let (bg_color, stroke_color) = if is_checked {
-        if is_active {
-            (Color32::from_rgb(0, 90, 170), Color32::from_rgb(0, 90, 170))
-        } else if is_hovered {
-            (
-                Color32::from_rgb(30, 140, 235),
-                Color32::from_rgb(30, 140, 235),
-            )
-        } else {
-            (
-                Color32::from_rgb(0, 120, 212),
-                Color32::from_rgb(0, 120, 212),
-            )
-        }
-    } else if is_active {
-        if is_dark {
-            (
-                Color32::from_rgb(50, 50, 58),
-                Color32::from_rgb(130, 130, 145),
-            )
-        } else {
-            (
-                Color32::from_rgb(225, 230, 238),
-                Color32::from_rgb(130, 140, 155),
-            )
-        }
-    } else if is_hovered {
-        if is_dark {
-            (
-                Color32::from_rgb(45, 45, 52),
-                Color32::from_rgb(115, 115, 128),
-            )
-        } else {
-            (
-                Color32::from_rgb(238, 242, 248),
-                Color32::from_rgb(145, 155, 170),
-            )
-        }
-    } else if is_dark {
-        (Color32::from_rgb(32, 32, 36), Color32::from_rgb(80, 80, 90))
-    } else {
-        (Color32::WHITE, Color32::from_rgb(180, 185, 195))
-    };
-
-    painter.rect(
-        rect,
-        radius,
-        bg_color,
-        Stroke::new(1.4_f32, stroke_color),
-        StrokeKind::Inside,
-    );
-
-    if is_checked {
-        // Crisp checkmark path centered within the 22x22 square
-        let p1 = pos2(rect.left() + 5.5, rect.center().y);
-        let p2 = pos2(rect.left() + 9.0, rect.bottom() - 6.0);
-        let p3 = pos2(rect.right() - 5.5, rect.top() + 6.0);
-        let stroke = Stroke::new(2.2_f32, Color32::WHITE);
-        painter.line_segment([p1, p2], stroke);
-        painter.line_segment([p2, p3], stroke);
-    }
-
-    response
 }
 
 #[cfg(test)]

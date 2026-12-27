@@ -13,8 +13,8 @@
 - **Password-Protected PDFs**: Asks for the password when needed. Saved copies stay protected.
 - **Edge-Style Tabbed Interface**: Client-Side Decorations (CSD) title bar, draggable header, collapsible path bar (`Ctrl+L`), and instant tabs (`Ctrl+T` / `Ctrl+W`).
 - **Native Touchpad Pinch-to-Zoom**: Fluid, continuous trackpad pinch zoom via Wayland pointer gestures (`zwp_pointer_gestures_v1`) without requiring the Ctrl key.
-- **Native ISO 32000 PDF Annotation Embedding**: Highlights, freehand ink, and multiline text boxes save directly into the PDF file (`/Highlight`, `/Ink`, `/FreeText`). Annotations appear natively when shared or opened in Microsoft Edge, Google Chrome, Evince, or Adobe Acrobat.
-- **Dynamic Text Box Tool**: Inline multiline editing with live horizontal drag resizing, word wrapping, font size chooser (10–36 pt), and transparent background with preset color palette.
+- **Native ISO 32000 PDF Annotation Embedding**: Highlights, freehand ink, and multiline text boxes save directly into the PDF file (`/Highlight`, `/Ink`, and stamps with real text). Annotations appear natively when shared or opened in Microsoft Edge, Google Chrome, Evince, or Adobe Acrobat.
+- **Text Tool**: Press `T`, click the page and type. A small toolbar next to the text sets size and color. Drag to move, pull the right edge to change the width, and click any text to edit it again.
 - **Integrated Highlighter & Eraser**: Translucent text highlight overlay and freehand draw with 6 preset colors and thickness slider; eraser tool deletes annotations on click or swipe.
 - **Background Multithreaded Search**: Instant text search streaming results page-by-page from the worker thread without freezing the UI (`Ctrl+F`).
 - **Interactive Outline / Table of Contents**: Collapsible sidebar navigation jumping to chapters and sections instantly.
@@ -54,7 +54,7 @@ This installs the binary to `~/.local/bin/verso-reader`, Pdfium to `~/.local/lib
 
 ### Update Notice
 
-At startup, Verso Reader asks GitHub for the latest version number and shows a notice if yours is older. It never installs anything by itself. To turn this off, open Preferences and clear **Tell me when a new version is available**.
+At startup, Verso Reader asks GitHub for the latest version number and shows a notice if yours is older. It never installs anything by itself. To turn this off, open Preferences > About and switch off **Tell me about new versions**.
 
 ---
 
@@ -82,7 +82,7 @@ At startup, Verso Reader asks GitHub for the latest version number and shows a n
 | **Eraser Tool** | `E` / Toolbar toggle |
 | **Undo / Redo** | `Ctrl+Z` / `Ctrl+Y` |
 | **Save Embedded PDF** | `Ctrl+S` / Toolbar Save |
-| **Toggle Fullscreen** | `F11` (or `Esc` to exit) |
+| **Toggle Fullscreen** | `F11` (exit with `Esc`, or move the pointer to the top and click the cross) |
 | **Performance Debug HUD**| `F3` (FPS, frame time, texture cache usage) |
 
 ---
@@ -114,7 +114,7 @@ bash scripts/pipeline.sh
 The pipeline automatically runs:
 1. `cargo fmt --check` (Style verification)
 2. `cargo clippy --all-targets -- -D warnings` (Strict linting)
-3. `cargo test` (144 automated unit, load, and stress tests)
+3. `cargo test` (150 automated unit, load, and stress tests)
 4. `cargo build --release` (LTO-optimized release compilation)
 5. `scripts/package.sh` (Packages `dist/verso-reader-linux-x86_64.tar.gz` and SHA256 checksum)
 

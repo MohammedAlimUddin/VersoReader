@@ -81,34 +81,21 @@ fn main() -> eframe::Result<()> {
 pub fn setup_custom_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 
-    let candidate_paths = [
-        "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansBengaliUI-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSerifBengali-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSansBengali-Regular.ttf",
-        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
-        "/usr/share/fonts/truetype/freefont/FreeSerif.ttf",
-        "/usr/share/fonts/truetype/lohit-bengali/Lohit-Bengali.ttf",
-    ];
-
-    for path in candidate_paths {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert(
-                "unicode_bengali".to_string(),
-                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .push("unicode_bengali".to_string());
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .push("unicode_bengali".to_string());
-            break;
-        }
+    if let Some(bytes) = platform::unicode_font() {
+        fonts.font_data.insert(
+            "unicode_bengali".to_string(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .push("unicode_bengali".to_string());
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .push("unicode_bengali".to_string());
     }
 
     ctx.set_fonts(fonts);

@@ -1,3 +1,4 @@
+pub mod about;
 pub mod findbar;
 pub mod icons;
 pub mod pathbar;
@@ -5,6 +6,7 @@ pub mod recents;
 pub mod settings_tab;
 pub mod sidebar_toc;
 pub mod tabbar;
+pub mod text_box_bar;
 pub mod theme;
 pub mod toolbar;
 pub mod viewer;

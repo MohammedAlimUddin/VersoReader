@@ -411,7 +411,7 @@ impl Toolbar {
             vec2(32.0, 32.0),
             text_active,
             true,
-            "Text tool (click on page to add or edit text boxes)",
+            "Text (T): click the page and type",
             |p, r, c| paint_text_tool(p, r, c, text_active),
         );
         if text_btn.clicked() {

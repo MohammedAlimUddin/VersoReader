@@ -90,6 +90,7 @@ If all fail, the worker sends `Event::PdfiumError` with the exact searched paths
 
 ## 5. Rendering Pipeline & Texture Cache
 * **Virtualization**: Layout is calculated upfront using page sizes returned at open. Only pages intersecting the viewport plus 1 page of prefetch above/below are rendered and drawn.
+* **Zoom Anchoring**: `zoomed_scroll_offset` keeps the spot under the pointer still, horizontally and vertically. It tracks the spot on its page, because gaps and margins do not scale.
 * **Sharp Rendering & GPU Fallbacks**: Visible pages are requested at exact device pixel resolution (`sharp_width`) with top priority (`priority: 1`), rendering in ~30ms directly from PDFium without initial low-res blurriness. During active zooming or annotation updates, existing cached textures serve as GPU-filtered bilinear fallbacks until the new sharp texture finishes rendering, preventing white flashes or blur lockups.
 * **Worker Command Scheduling**: The background worker thread prunes stale generation requests upon receiving new zoom/scroll commands and prioritizes visible page renders before prefetch tasks.
 * **Texture Limits**: Maximum texture side is capped at 6144 px.
@@ -114,6 +115,7 @@ src/
     transform.rs   Canonical <-> screen coordinate transforms (PageTransform)
   platform/
     mod.rs         Platform-specific abstractions
+    memory.rs      Gives freed memory back to the system (malloc_trim)
     dialog.rs      Native file chooser (one or several files)
     update.rs      Background check for a newer GitHub release (can be turned off)
     ipc.rs         Single-instance Unix domain socket IPC listener and client
@@ -121,13 +123,15 @@ src/
   ui/
     mod.rs         UI components export
     tabbar.rs      Document tabs and Settings tab navigation
+    about.rs       About box
+    text_box_bar.rs Size, color, delete and done buttons next to a text box
     recents.rs     New Tab page: last 10 documents, starred, search, list or grid
     pathbar.rs     Collapsible path input and open bar
     toolbar.rs     Page controls, zoom, rotation, tools, settings
     sidebar_toc.rs Table of contents outline tree
     findbar.rs     In-document search bar
     viewer.rs      Continuous virtualized page viewer
-    settings_tab.rs Application settings view
+    settings_tab.rs Preferences page; changes apply and save at once
 scripts/
   setup_pdfium.sh  Automated downloader for prebuilt libpdfium.so
 ARCHITECTURE.md    System architecture documentation
@@ -168,7 +172,7 @@ PROGRESS.md        Milestone checklist and verification status
 ## 9. Annotation Storage & Lifecycle
 * **Storage Invariant**: Annotations (`Highlight`, `TextBox`) are stored strictly in canonical coordinates (points, unrotated, origin top-left).
 * **Storage Path**: Persisted as JSON in `~/.local/share/pdfview/annotations/<blake3(abs path + file size)>.json`.
-* **Direct PDF Embedding (`Ctrl+S`)**: Native ISO 32000 `/Highlight`, `/Ink`, and `/FreeText` annotations are embedded directly into the document using an atomic temporary-file-and-rename pipeline that streams to disk instead of building the whole file in memory, enabling seamless viewing across Microsoft Edge, Chrome, and Adobe Acrobat.
+* **Direct PDF Embedding (`Ctrl+S`)**: Native ISO 32000 `/Highlight`, `/Ink`, and `/Stamp` (text box) annotations are embedded directly into the document using an atomic temporary-file-and-rename pipeline that streams to disk instead of building the whole file in memory, enabling seamless viewing across Microsoft Edge, Chrome, and Adobe Acrobat.
 * **Document Persistence & Lifecycle**:
   - When opening a document, annotations are extracted directly from the PDF file (`extract_annotations_from_doc`).
   - The worker reads each document's pages in the background and sends `AnnotationsReady` when done. It never rewrites a page before reading it, and a save requested earlier waits for that event.
@@ -178,8 +182,8 @@ PROGRESS.md        Milestone checklist and verification status
 * **Undo / Redo**: Bounded per-tab undo/redo stack (`UndoStack`, max 50 actions) for highlights and text boxes (`Add`, `Delete`, `Modify`), bound to `Ctrl+Z` and `Ctrl+Y` / `Ctrl+Shift+Z`.
 * **Hit-Testing & Interaction Tools**:
   - **Highlighter**: Dragging over text creates line-height-adjusted highlight rectangles (`adjust_rect_thickness`), centering the band vertically on lines. Dragging in whitespace or margins creates freehand ink strokes. Drawn with native PDFium `FXDIB_BLEND_MULTIPLY` blending.
-  - **Text Tool**: Clicking on a page creates an inline `egui::TextEdit::multiline` text box. Double-clicking existing boxes edits them; clicking and dragging moves them across pages with full rotation support; pressing `Delete` deletes selected boxes; empty boxes are discarded on commit. Text is rendered continuously using egui's text layout engine over a transparent background matching the selected font color.
-  - **Text Box Resizing**: Selected and actively editing text boxes feature an interactive circular handle on the right edge. Hovering displays `CursorIcon::ResizeHorizontal`; dragging resizes box width (clamped $\ge 40\text{ pt}$) with dynamic multiline text reflow and wrapping; mouse release pushes an undoable `ModifyTextBox` action.
+  - **Text Tool**: Clicking a page starts a text box; clicking existing text edits it, and dragging it or its outline moves it. Clicking away, `Esc` or closing the tab keeps the text, and only the next click starts another box. `text_box_bar.rs` shows size, color, delete and done next to the box. The editor uses the same layout as the finished text, so nothing shifts.
+  - **Text Box Resizing**: Selected and actively editing text boxes feature a grip on the right edge. Hovering displays `CursorIcon::ResizeHorizontal`; dragging resizes box width (clamped $\ge 40\text{ pt}$) with dynamic multiline text reflow and wrapping; mouse release pushes an undoable `ModifyTextBox` action.
   - **Settings**: Active highlighter color/thickness, text font size, text color, and touchpad/mouse wheel multipliers persist in `~/.config/pdfview/settings.toml`.
 
 ---
@@ -192,7 +196,7 @@ PROGRESS.md        Milestone checklist and verification status
   - In `Command::Render`, a safety check purges any remaining solid-block annotations before `page.render_with_config`, guaranteeing that visible pages never render with opaque backgrounds regardless of prefetch or race timing.
 * **Transparent egui Text Layering**:
   - Text annotations are rendered exclusively through egui's galley layout engine with transparent backgrounds and the exact author-selected font colors.
-  - Native save (`Command::SaveDoc`) serializes standard ISO 32000 `/FreeText` annotations with transparent interior color (`/IC`) and borderless style, and cleans the in-memory document immediately after saving.
+  - Native save (`Command::SaveDoc`) writes each text box as a `/Stamp` whose appearance holds real text objects, because PDFium cannot give a `/FreeText` an appearance and other apps then draw a filled box. The `VersoReader:size=` creator marks these stamps so they are read back as text boxes; stamps from other apps are left alone. Saving cleans the in-memory document immediately after saving.
 
 ---
 
@@ -204,6 +208,7 @@ PROGRESS.md        Milestone checklist and verification status
   1. **OpenGL Texture Cache**: Purges all GPU texture handles (`cache.clear_doc(doc_id)`).
   2. **Page Text Cache**: Drops extracted character bounding boxes (`text_cache.clear_doc(doc_id)`).
   3. **Worker Pdfium Document**: Dispatches `Command::UnloadDoc { doc_id }`, which drops the `PdfDocument` handle and releases C++ font tables and page buffers.
+* **Returning Memory**: glibc keeps freed blocks inside the process, so unloading alone does not lower memory use. The worker calls `platform::memory::release_unused` once it has been idle for 2 seconds after any work.
 * **Minimal Memory Footprint & Seamless Wakeup**:
   - Dormant tabs retain only ~1 KB of tab metadata in RAM (path, page count, scroll offset, zoom, rotation, annotations, nav history).
   - In the tab bar, dormant tabs display italicized titles and a sleeping tooltip: `"Sleeping tab to save memory — click to wake"`.

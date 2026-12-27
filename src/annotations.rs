@@ -265,23 +265,6 @@ pub struct EditingTextBox {
 }
 
 impl EditingTextBox {
-    /// Estimates height based on font size, width, and wrapped line count.
-    pub fn estimated_height(&self) -> f32 {
-        let chars_per_line = (self.width / (self.font_size * 0.52)).max(1.0);
-        let mut total_lines = 0.0;
-        for line in self.text.lines() {
-            let count = (line.chars().count() as f32 / chars_per_line)
-                .ceil()
-                .max(1.0);
-            total_lines += count;
-        }
-        if total_lines == 0.0 {
-            total_lines = 1.0;
-        }
-        let line_h = (self.font_size * 1.3).max(6.0);
-        total_lines * line_h + 8.0
-    }
-
     pub fn new(page: usize, pos: [f32; 2], font_size: f32, color: AnnotationColor) -> Self {
         Self {
             id: None,
@@ -293,6 +276,23 @@ impl EditingTextBox {
             width: 180.0,
             is_new: true,
         }
+    }
+
+    /// A new box for a click on the page: the first line is centered on the pointer, and the box
+    /// stays inside a page of the given width.
+    pub fn at_click(
+        page: usize,
+        click: [f32; 2],
+        font_size: f32,
+        color: AnnotationColor,
+        page_width: f32,
+    ) -> Self {
+        let right = page_width - 12.0;
+        let x = click[0].min(right - 80.0).max(0.0);
+        let y = (click[1] - font_size * 0.65).max(0.0);
+        let mut new = Self::new(page, [x, y], font_size, color);
+        new.width = (right - x).clamp(80.0, 240.0);
+        new
     }
 
     pub fn from_existing(tb: &TextBox) -> Self {
@@ -582,6 +582,17 @@ impl UndoStack {
 mod tests {
     use super::*;
     use egui::pos2;
+
+    #[test]
+    fn test_new_text_box_stays_on_page() {
+        let color = PRESET_TEXT_COLORS[0];
+        let tb = EditingTextBox::at_click(0, [100.0, 200.0], 16.0, color, 612.0);
+        assert_eq!(tb.pos[0], 100.0);
+        assert!(tb.pos[1] < 200.0 && tb.pos[1] + 16.0 * 1.3 > 200.0);
+        assert_eq!(tb.width, 240.0);
+        let edge = EditingTextBox::at_click(0, [605.0, 3.0], 16.0, color, 612.0);
+        assert!(edge.pos[0] + edge.width <= 612.0 && edge.pos[1] >= 0.0);
+    }
 
     #[test]
     fn test_thickness_rect_math() {

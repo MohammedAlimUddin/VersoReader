@@ -100,6 +100,10 @@ pub fn start_worker(ctx: egui::Context) -> (Sender<Command>, Receiver<Event>) {
     (tx_cmd, rx_evt)
 }
 
+/// Idle time before freed memory is given back. Long enough that scrolling never waits for it, and
+/// that the UI has dropped the textures of a tab that was just put to sleep.
+const TRIM_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Background read of a document's existing annotations. Its presence in the queue means
 /// some pages have not been read yet, so nothing on them may be stripped or rewritten.
 struct AnnotationScan {
@@ -139,6 +143,8 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
     let mut annotation_scans: VecDeque<AnnotationScan> = VecDeque::new();
     let mut thumbnails: VecDeque<(String, PathBuf)> = VecDeque::new();
     let mut cmd_queue: VecDeque<Command> = VecDeque::new();
+    // Set after any work, cleared once the memory it freed went back to the system
+    let mut needs_trim = false;
 
     // Command loop: processes incoming UI requests sequentially on the worker thread.
     // Drains pending commands so intermediate stale zoom generations are dropped instantly.
@@ -154,12 +160,23 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
                     Err(crossbeam_channel::TryRecvError::Empty) => None,
                     Err(crossbeam_channel::TryRecvError::Disconnected) => break,
                 }
+            } else if needs_trim {
+                match rx_cmd.recv_timeout(TRIM_DELAY) {
+                    Ok(cmd) => Some(cmd),
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                        crate::platform::memory::release_unused();
+                        needs_trim = false;
+                        continue;
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                }
             } else {
                 match rx_cmd.recv() {
                     Ok(cmd) => Some(cmd),
                     Err(_) => break,
                 }
             };
+            needs_trim = true;
             if let Some(cmd) = next {
                 cmd_queue.push_back(cmd);
             }
@@ -625,7 +642,7 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
                     pages,
                     highlights,
                 } => {
-                    if let Some(doc) = documents.get(&doc_id) {
+                    if let Some(doc) = documents.get_mut(&doc_id) {
                         // Rewriting a page drops what is on it, so read unscanned pages first.
                         for &page_idx in &pages {
                             if let Ok(mut page) = doc.pages().get(page_idx as i32) {
@@ -658,7 +675,7 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
                     highlights,
                     text_boxes,
                 } => {
-                    if let Some(doc) = documents.get(&doc_id) {
+                    if let Some(doc) = documents.get_mut(&doc_id) {
                         let mut target_pages =
                             doc_annotated_pages.remove(&doc_id).unwrap_or_default();
                         for hl in &highlights {
@@ -856,6 +873,15 @@ fn publish_found_annotations(
     });
 }
 
+/// Text boxes are saved as stamps that hold real text, because PDFium can only store drawn text in
+/// stamps and other PDF apps show a FreeText annotation without one as a filled box.
+fn is_text_box_stamp(annot: &PdfPageAnnotation) -> bool {
+    annot.annotation_type() == PdfPageAnnotationType::Stamp
+        && annot
+            .creator()
+            .is_some_and(|c| c.starts_with("VersoReader:size="))
+}
+
 /// Removes external FreeText, Text notes and Popup annotations from the in-memory page so PDFium
 /// never rasterizes solid background blocks into the bitmap. Text boxes are drawn by the UI.
 fn strip_overlay_annotations(page: &mut PdfPage) {
@@ -869,7 +895,8 @@ fn strip_overlay_annotations(page: &mut PdfPage) {
                 PdfPageAnnotationType::FreeText
                     | PdfPageAnnotationType::Text
                     | PdfPageAnnotationType::Popup
-            ) {
+            ) || is_text_box_stamp(&annot)
+            {
                 let _ = annots.delete_annotation(annot);
             }
         }
@@ -1490,7 +1517,8 @@ pub fn extract_annotations_from_page(
                     thickness: stroke_width,
                 });
             }
-        } else if annot.annotation_type() == PdfPageAnnotationType::FreeText
+        } else if is_text_box_stamp(&annot)
+            || annot.annotation_type() == PdfPageAnnotationType::FreeText
             || (annot.annotation_type() == PdfPageAnnotationType::Text
                 && !annot.contents().unwrap_or_default().is_empty())
         {
@@ -1554,9 +1582,101 @@ pub fn extract_annotations_from_doc(doc: &PdfDocument) -> (Vec<Highlight>, Vec<T
     (highlights, text_boxes)
 }
 
+/// Line spacing and height above the baseline of saved text, as multiples of the font size.
+/// They match the font the viewer draws text boxes with.
+const TEXT_LINE_HEIGHT: f32 = 1.15;
+const TEXT_ASCENT: f32 = 0.93;
+
+/// Fonts for saved text boxes: the built-in Helvetica, and a system font for other scripts.
+struct TextBoxFonts {
+    latin: PdfFontToken,
+    unicode: Option<PdfFontToken>,
+}
+
+impl TextBoxFonts {
+    fn load(doc: &mut PdfDocument, text_boxes: &[TextBox]) -> Self {
+        let needs_unicode = text_boxes.iter().any(|tb| !tb.text.chars().all(is_latin));
+        let fonts = doc.fonts_mut();
+        Self {
+            latin: fonts.helvetica(),
+            unicode: needs_unicode
+                .then(crate::platform::unicode_font)
+                .flatten()
+                .and_then(|bytes| fonts.load_true_type_from_bytes(&bytes, true).ok()),
+        }
+    }
+
+    /// Splits a line into parts that can each be drawn with one font, as the Bengali fonts have
+    /// no English letters. Spaces stay with the text before them.
+    fn runs(&self, line: &str) -> Vec<(String, PdfFontToken)> {
+        let mut runs: Vec<(String, PdfFontToken)> = Vec::new();
+        for c in line.chars() {
+            let font = match self.unicode {
+                Some(font) if !is_latin(c) => font,
+                _ => self.latin,
+            };
+            match runs.last_mut() {
+                Some((text, current)) if c == ' ' || *current == font => text.push(c),
+                _ => runs.push((c.to_string(), font)),
+            }
+        }
+        runs
+    }
+}
+
+/// True if the built-in PDF fonts can show the character.
+fn is_latin(c: char) -> bool {
+    u32::from(c) < 0x100
+}
+
+/// Distance from the start of a text to where the next text continues.
+fn text_advance(doc: &PdfDocument, text: &str, font: PdfFontToken, font_size: f32) -> f32 {
+    let width = |text: String| {
+        PdfPageTextObject::new(doc, text, font, PdfPoints::new(font_size))
+            .and_then(|object| object.bounds())
+            .map_or(0.0, |bounds| bounds.width().value)
+    };
+    // Bounds leave out spaces at the ends, so measure between two marks.
+    width(format!(".{text}.")) - width("..".to_string())
+}
+
+/// Breaks the text of a box into lines that fit its width.
+fn wrap_text_box(doc: &PdfDocument, tb: &TextBox, width: f32, fonts: &TextBoxFonts) -> Vec<String> {
+    let fits = |line: &str| {
+        let runs = fonts.runs(line.trim_end());
+        let advances = runs
+            .iter()
+            .map(|(text, font)| text_advance(doc, text, *font, tb.font_size));
+        advances.sum::<f32>() <= width
+    };
+    let mut lines = Vec::new();
+    for paragraph in tb.text.lines() {
+        let paragraph = paragraph.replace('\t', "    ");
+        let mut line = String::new();
+        for word in paragraph.split_inclusive(' ') {
+            if !line.is_empty() && !fits(&format!("{line}{word}")) {
+                lines.push(std::mem::take(&mut line));
+            }
+            if fits(word) {
+                line.push_str(word);
+                continue;
+            }
+            // A single word wider than the box is broken between letters.
+            for c in word.chars() {
+                if !line.is_empty() && !fits(&format!("{line}{c}")) {
+                    lines.push(std::mem::take(&mut line));
+                }
+                line.push(c);
+            }
+        }
+        lines.push(line);
+    }
+    lines
+}
+
 /// Applies highlights and text boxes directly to specified pages in PDFium.
 pub fn apply_annotations_to_doc_on_pages(
-    doc: &PdfDocument,
+    doc: &mut PdfDocument,
     highlights: &[Highlight],
     text_boxes: &[TextBox],
     pages: impl IntoIterator<Item = usize>,
@@ -1571,6 +1691,8 @@ pub fn apply_annotations_to_doc_on_pages(
         text_box_map.entry(tb.page).or_default().push(tb);
     }
 
+    let fonts = (!text_boxes.is_empty()).then(|| TextBoxFonts::load(doc, text_boxes));
+    let doc = &*doc;
     let total_pages = doc.pages().len() as usize;
 
     for page_idx in pages {
@@ -1598,7 +1720,8 @@ pub fn apply_annotations_to_doc_on_pages(
                     PdfPageAnnotation::Highlight(_)
                         | PdfPageAnnotation::Ink(_)
                         | PdfPageAnnotation::FreeText(_)
-                ) {
+                ) || is_text_box_stamp(&annot)
+                {
                     let _ = annots.delete_annotation(annot);
                 }
             }
@@ -1733,38 +1856,55 @@ pub fn apply_annotations_to_doc_on_pages(
             }
         }
 
-        if let Some(page_boxes) = text_box_map.get(&page_idx) {
+        if let (Some(page_boxes), Some(fonts)) = (text_box_map.get(&page_idx), &fonts) {
             for tb in page_boxes {
-                if let Ok(mut annot) = annots.create_free_text_annotation(&tb.text) {
-                    let box_h = tb.estimated_height();
-                    let p_tl =
-                        canonical_point_to_user(tb.pos[0], tb.pos[1], cl, cr, cb, ct, rotation);
-                    let p_br = canonical_point_to_user(
-                        tb.pos[0] + tb.width.max(40.0),
-                        tb.pos[1] + box_h,
-                        cl,
-                        cr,
-                        cb,
-                        ct,
-                        rotation,
-                    );
-                    let pdf_left = p_tl.0.min(p_br.0);
-                    let pdf_right = p_tl.0.max(p_br.0);
-                    let pdf_bottom = p_tl.1.min(p_br.1);
-                    let pdf_top = p_tl.1.max(p_br.1);
-                    let pdf_rect =
-                        PdfRect::new_from_values(pdf_bottom, pdf_left, pdf_top, pdf_right);
-                    let _ = annot.set_bounds(pdf_rect);
-                    let color = PdfColor::new(tb.color.r, tb.color.g, tb.color.b, 255);
-                    let _ = annot.set_stroke_color(color);
-                    let _ = annot.set_is_printed(true);
-                    let _ = annot.set_is_zoomable(true);
-                    let _ = annot.set_is_rotatable(true);
-                    let _ = annot.set_creator(&format!(
-                        "VersoReader:size={:.1}:color={},{},{}",
-                        tb.font_size, tb.color.r, tb.color.g, tb.color.b
-                    ));
+                let Ok(mut annot) = annots.create_stamp_annotation() else {
+                    continue;
+                };
+                let to_user = |x, y| canonical_point_to_user(x, y, cl, cr, cb, ct, rotation);
+                let width = tb.width.max(40.0);
+                let lines = wrap_text_box(doc, tb, width, fonts);
+                let line_h = tb.font_size * TEXT_LINE_HEIGHT;
+                let height = (lines.len() as f32 * line_h + 8.0).max(tb.estimated_height());
+                let start = to_user(tb.pos[0], tb.pos[1]);
+                let end = to_user(tb.pos[0] + width, tb.pos[1] + height);
+                // The bounds come first: PDFium sizes the drawing area from them.
+                let _ = annot.set_bounds(PdfRect::new_from_values(
+                    start.1.min(end.1),
+                    start.0.min(end.0),
+                    start.1.max(end.1),
+                    start.0.max(end.0),
+                ));
+
+                // Direction of a line of text on the page, so it reads upright on rotated pages.
+                let right = to_user(tb.pos[0] + 1.0, tb.pos[1]);
+                let angle = (right.1 - start.1).atan2(right.0 - start.0).to_degrees();
+                let color = PdfColor::new(tb.color.r, tb.color.g, tb.color.b, 255);
+                for (i, line) in lines.iter().enumerate() {
+                    let baseline = tb.pos[1] + tb.font_size * TEXT_ASCENT + i as f32 * line_h;
+                    let mut line_x = tb.pos[0];
+                    for (text, font) in fonts.runs(line.trim_end()) {
+                        let (x, y) = to_user(line_x, baseline);
+                        line_x += text_advance(doc, &text, font, tb.font_size);
+                        let size = PdfPoints::new(tb.font_size);
+                        let Ok(mut object) = PdfPageTextObject::new(doc, text, font, size) else {
+                            continue;
+                        };
+                        let _ = object.set_fill_color(color);
+                        let _ = object.rotate_counter_clockwise_degrees(angle);
+                        let _ = object.translate(PdfPoints::new(x), PdfPoints::new(y));
+                        let _ = annot.objects_mut().add_text_object(object);
+                    }
                 }
+
+                let _ = annot.set_contents(&tb.text);
+                let _ = annot.set_is_printed(true);
+                let _ = annot.set_is_zoomable(true);
+                let _ = annot.set_is_rotatable(true);
+                let _ = annot.set_creator(&format!(
+                    "VersoReader:size={:.1}:color={},{},{}",
+                    tb.font_size, tb.color.r, tb.color.g, tb.color.b
+                ));
             }
         }
 
@@ -1777,7 +1917,7 @@ pub fn apply_annotations_to_doc_on_pages(
 /// Applies highlights and text boxes directly to a PdfDocument's pages in PDFium.
 /// Removes previous highlight, ink, and free text annotations and regenerates them.
 pub fn apply_annotations_to_doc(
-    doc: &PdfDocument,
+    doc: &mut PdfDocument,
     highlights: &[Highlight],
     text_boxes: &[TextBox],
 ) -> Result<(), String> {
@@ -1795,7 +1935,10 @@ pub fn apply_annotations_to_doc(
 
 /// Helper wrapper for applying only highlights.
 #[allow(dead_code)]
-pub fn apply_highlights_to_doc(doc: &PdfDocument, highlights: &[Highlight]) -> Result<(), String> {
+pub fn apply_highlights_to_doc(
+    doc: &mut PdfDocument,
+    highlights: &[Highlight],
+) -> Result<(), String> {
     apply_annotations_to_doc(doc, highlights, &[])
 }
 
@@ -3007,12 +3150,13 @@ pub(crate) mod tests {
             return;
         }
 
-        let doc = pdfium
+        let mut doc = pdfium
             .load_pdf_from_file(&path, None)
             .expect("load MLE.pdf");
 
         // Clean all pages of existing annotations so this roundtrip test starts from a clean baseline
-        apply_annotations_to_doc_on_pages(&doc, &[], &[], 0..doc.pages().len() as usize).unwrap();
+        let page_count = doc.pages().len() as usize;
+        apply_annotations_to_doc_on_pages(&mut doc, &[], &[], 0..page_count).unwrap();
 
         let hl1 = Highlight {
             id: 1,
@@ -3034,11 +3178,11 @@ pub(crate) mod tests {
             thickness: 12.0,
         };
 
-        apply_highlights_to_doc(&doc, &[hl1, hl2]).expect("apply highlights");
+        apply_highlights_to_doc(&mut doc, &[hl1, hl2]).expect("apply highlights");
         let bytes = doc.save_to_bytes().expect("save to bytes");
 
         // Reload from bytes
-        let reloaded_doc = pdfium
+        let mut reloaded_doc = pdfium
             .load_pdf_from_byte_vec(bytes, None)
             .expect("reload from bytes");
 
@@ -3060,7 +3204,7 @@ pub(crate) mod tests {
         let mut all_hl = extracted;
         all_hl.push(hl3);
 
-        apply_highlights_to_doc(&reloaded_doc, &all_hl).expect("apply 3 highlights");
+        apply_highlights_to_doc(&mut reloaded_doc, &all_hl).expect("apply 3 highlights");
         let bytes2 = reloaded_doc.save_to_bytes().expect("save to bytes2");
 
         let reloaded_doc2 = pdfium
@@ -3084,12 +3228,13 @@ pub(crate) mod tests {
             return;
         }
 
-        let doc = pdfium
+        let mut doc = pdfium
             .load_pdf_from_file(&path, None)
             .expect("load fixture");
 
         // Clean all pages of existing annotations so this roundtrip test starts from a clean baseline
-        apply_annotations_to_doc_on_pages(&doc, &[], &[], 0..doc.pages().len() as usize).unwrap();
+        let page_count = doc.pages().len() as usize;
+        apply_annotations_to_doc_on_pages(&mut doc, &[], &[], 0..page_count).unwrap();
 
         let tb = TextBox {
             id: 1,
@@ -3101,11 +3246,11 @@ pub(crate) mod tests {
             width: 200.0,
         };
 
-        apply_annotations_to_doc(&doc, &[], std::slice::from_ref(&tb))
+        apply_annotations_to_doc(&mut doc, &[], std::slice::from_ref(&tb))
             .expect("apply text box annotation");
         let bytes = doc.save_to_bytes().expect("save to bytes");
 
-        let reloaded = pdfium
+        let mut reloaded = pdfium
             .load_pdf_from_byte_vec(bytes, None)
             .expect("reload from bytes");
 
@@ -3120,13 +3265,13 @@ pub(crate) mod tests {
         let render_config = PdfRenderConfig::new()
             .set_target_width(800)
             .render_annotations(true);
-        let clean_doc = pdfium.load_pdf_from_file(&path, None).unwrap();
-        apply_highlights_to_doc(&clean_doc, &[]).unwrap();
+        let mut clean_doc = pdfium.load_pdf_from_file(&path, None).unwrap();
+        apply_highlights_to_doc(&mut clean_doc, &[]).unwrap();
         let orig_page = clean_doc.pages().get(0).unwrap();
         let orig_bmp = orig_page.render_with_config(&render_config).unwrap();
 
         // Clean reloaded doc of FreeText annotations as the worker does upon open
-        apply_highlights_to_doc(&reloaded, &extracted_hl).unwrap();
+        apply_highlights_to_doc(&mut reloaded, &extracted_hl).unwrap();
         let page0 = reloaded.pages().get(0).unwrap();
         let bmp = page0.render_with_config(&render_config).unwrap();
         let orig_rgba = orig_bmp.as_rgba_bytes();
@@ -3145,6 +3290,90 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn saved_text_boxes_show_as_colored_text_without_a_filled_box() {
+        let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = bind_pdfium().expect("Pdfium must be available");
+        for rotation in [
+            PdfPageRenderRotation::None,
+            PdfPageRenderRotation::Degrees90,
+            PdfPageRenderRotation::Degrees180,
+            PdfPageRenderRotation::Degrees270,
+        ] {
+            let mut doc = pdfium.create_new_pdf().unwrap();
+            let mut page = doc
+                .pages_mut()
+                .create_page_at_end(PdfPagePaperSize::a4())
+                .unwrap();
+            page.set_rotation(rotation);
+            drop(page);
+
+            let text_box = |pos, text: &str| TextBox {
+                id: 1,
+                page: 0,
+                pos,
+                text: text.to_string(),
+                font_size: 20.0,
+                color: AnnotationColor::new(200, 0, 0),
+                width: 150.0,
+            };
+            let boxes = [
+                text_box([60.0, 80.0], "A note that wraps over lines\n\nCafé (50%)"),
+                text_box([60.0, 300.0], "Note বাংলা ok, a longwordthatdoesnotfit"),
+            ];
+            // Saving again must replace the boxes, not add to them.
+            apply_annotations_to_doc(&mut doc, &[], &boxes).unwrap();
+            apply_annotations_to_doc(&mut doc, &[], &boxes).unwrap();
+            let bytes = doc.save_to_bytes().unwrap();
+            let saved = pdfium.load_pdf_from_byte_vec(bytes, None).unwrap();
+            assert_eq!(saved.pages().get(0).unwrap().annotations().len(), 2);
+
+            // Without a render rotation the page comes out upright, as readers see it.
+            let config = PdfRenderConfig::new()
+                .set_target_width(600)
+                .render_annotations(true);
+            let page = saved.pages().get(0).unwrap();
+            let scale = 600.0 / page.width().value;
+            let bitmap = page.render_with_config(&config).unwrap();
+            let (w, rgba) = (bitmap.width() as usize, bitmap.as_rgba_bytes());
+            let (x0, y0) = ((60.0 * scale) as usize, (80.0 * scale) as usize);
+            let (x1, y1) = ((210.0 * scale) as usize, (180.0 * scale) as usize);
+            let (mut red, mut red_outside) = (0, 0);
+            for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (i % w, i / w);
+                if px[0] > 150 && px[1] < 80 && px[2] < 80 {
+                    if (x0..=x1).contains(&x) && (y0..=y1).contains(&y) {
+                        red += 1;
+                    } else if y < (290.0 * scale) as usize {
+                        red_outside += 1;
+                    }
+                }
+            }
+            let area = (x1 - x0) * (y1 - y0);
+            assert!(red > area / 100, "{rotation:?}: text is missing ({red})");
+            assert!(red < area / 3, "{rotation:?}: the box is filled ({red})");
+            assert_eq!(red_outside, 0, "{rotation:?}: text left its box");
+
+            drop(bitmap);
+            drop(page);
+            let (_, read_back) = extract_annotations_from_doc(&saved);
+            assert_eq!(read_back.len(), 2);
+            for (a, b) in read_back.iter().zip(&boxes) {
+                assert_eq!(
+                    (&a.text, a.color, a.font_size),
+                    (&b.text, b.color, b.font_size)
+                );
+                assert!((a.pos[0] - b.pos[0]).abs() < 0.1 && (a.pos[1] - b.pos[1]).abs() < 0.1);
+                assert!((a.width - b.width).abs() < 0.1);
+            }
+            assert_eq!(
+                saved.pages().get(0).unwrap().annotations().len(),
+                0,
+                "the app draws text boxes itself, so they must not stay in the page"
+            );
+        }
+    }
+
+    #[test]
     fn test_apply_highlights_to_doc_renders_multiply_bitmap() {
         let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let pdfium = bind_pdfium().expect("Pdfium must be available for fixture test");
@@ -3153,7 +3382,7 @@ pub(crate) mod tests {
             return;
         }
 
-        let doc = pdfium
+        let mut doc = pdfium
             .load_pdf_from_file(&path, None)
             .expect("load MLE.pdf");
         let render_config = PdfRenderConfig::new()
@@ -3202,7 +3431,7 @@ pub(crate) mod tests {
             thickness: 12.0,
         };
 
-        apply_highlights_to_doc(&doc, &[hl, hl_ink]).expect("apply highlights");
+        apply_highlights_to_doc(&mut doc, &[hl, hl_ink]).expect("apply highlights");
 
         let hl_rgba = doc
             .pages()
@@ -3257,13 +3486,13 @@ pub(crate) mod tests {
             return;
         }
 
-        let doc = pdfium
+        let mut doc = pdfium
             .load_pdf_from_file(&path, None)
             .expect("load MLE.pdf");
 
         // If the fixture does not already have pre-baked text box annotations, bake sample annotations
         // in-memory first so extraction, non-black-box rendering, and save/reload roundtrip test reliably.
-        let (doc, extracted_hl, extracted_tb) = {
+        let (mut doc, extracted_hl, extracted_tb) = {
             let (hl, tb) = extract_annotations_from_doc(&doc);
             if tb.len() >= 3 {
                 (doc, hl, tb)
@@ -3317,7 +3546,7 @@ pub(crate) mod tests {
                         width: 150.0,
                     },
                 ];
-                apply_annotations_to_doc(&doc, &sample_hl, &sample_tb)
+                apply_annotations_to_doc(&mut doc, &sample_hl, &sample_tb)
                     .expect("apply sample annotations");
                 let bytes = doc.save_to_bytes().expect("save sample annotations");
                 let reloaded = pdfium
@@ -3369,7 +3598,7 @@ pub(crate) mod tests {
         }
 
         // Test saving with all annotations
-        apply_annotations_to_doc(&doc, &extracted_hl, &extracted_tb)
+        apply_annotations_to_doc(&mut doc, &extracted_hl, &extracted_tb)
             .expect("apply annotations for save");
         let bytes = doc.save_to_bytes().expect("save to bytes");
         let reloaded = pdfium.load_pdf_from_byte_vec(bytes, None).expect("reload");
@@ -3688,7 +3917,7 @@ pub(crate) mod tests {
         }
 
         let pdfium = bind_pdfium().unwrap();
-        let doc = pdfium.load_pdf_from_file(&path, None).unwrap();
+        let mut doc = pdfium.load_pdf_from_file(&path, None).unwrap();
         println!("Tanenbaum page count: {}", doc.pages().len());
         for p in 0..5.min(doc.pages().len()) {
             let page = doc.pages().get(p).unwrap();
@@ -3755,7 +3984,7 @@ pub(crate) mod tests {
             alpha: 0.35,
             thickness: 1.0,
         };
-        apply_annotations_to_doc_on_pages(&doc, std::slice::from_ref(&orig_hl), &[], Some(1))
+        apply_annotations_to_doc_on_pages(&mut doc, std::slice::from_ref(&orig_hl), &[], Some(1))
             .unwrap();
 
         let mut extracted_hl = Vec::new();
@@ -3949,7 +4178,7 @@ pub(crate) mod tests {
                 .create_page_at_end(PdfPagePaperSize::a4())
                 .expect("create page");
         }
-        apply_annotations_to_doc(&doc, highlights, text_boxes).expect("apply annotations");
+        apply_annotations_to_doc(&mut doc, highlights, text_boxes).expect("apply annotations");
         let path =
             std::env::temp_dir().join(format!("verso_safety_{}_{name}.pdf", std::process::id()));
         std::fs::write(&path, doc.save_to_bytes().expect("serialize")).expect("write temp pdf");

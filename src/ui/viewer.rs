@@ -13,6 +13,7 @@ use crate::pdf::types::{
     CanonicalRect, DocId, LinkTarget, PageSize, PageTextData, SearchMatch, TextLocation,
     TextSelection,
 };
+use crate::ui::text_box_bar::{text_box_bar, BarAction};
 use crate::ui::theme::Theme;
 use crate::ui::toolbar::ActiveTool;
 
@@ -50,10 +51,12 @@ pub struct ViewerOutput {
     pub requests: Vec<PageRenderRequest>,
     pub text_requests: Vec<usize>,
     pub visible_viewport_height: f32,
-    pub current_scroll_offset_y: f32,
-    pub viewport_top: f32,
+    pub current_scroll_offset: egui::Vec2,
+    pub viewport: Rect,
     pub action: Option<ViewerAction>,
     pub annotations_changed: bool,
+    /// Font size and color picked in the small toolbar, to start the next text box with
+    pub text_style: Option<(f32, AnnotationColor)>,
 }
 
 /// Maximum texture side (in pixels) for page bitmaps.
@@ -145,16 +148,71 @@ pub fn draw_dotted_vertical_rect(
     }
 }
 
-/// Helper to test if a canonical point hits the right-edge resize handle of a text box.
-fn hit_test_resize_handle(
+/// Space between the text and the outline of a selected or edited text box.
+const TEXT_BOX_FRAME: f32 = 5.0;
+
+/// Screen area of the text in a text box, exactly as it is drawn.
+fn text_box_rect(
+    ui: &egui::Ui,
+    transform: &PageTransform,
+    zoom: f32,
     pos: [f32; 2],
+    text: &str,
+    font_size: f32,
     width: f32,
-    height: f32,
-    can_pt: egui::Pos2,
-    tol: f32,
-) -> bool {
-    let right = pos[0] + width.max(40.0);
-    (can_pt.x - right).abs() <= tol && can_pt.y >= pos[1] - 4.0 && can_pt.y <= pos[1] + height + 4.0
+) -> Rect {
+    let font_px = (font_size * zoom * PageTransform::DPI_SCALE).max(4.0);
+    let box_w = (width * zoom * PageTransform::DPI_SCALE).max(40.0);
+    let galley = ui.fonts(|f| {
+        f.layout(
+            text.to_string(),
+            egui::FontId::proportional(font_px),
+            Color32::BLACK,
+            box_w,
+        )
+    });
+    let origin = transform.canonical_to_screen(pos2(pos[0], pos[1]));
+    Rect::from_min_size(
+        origin,
+        vec2(box_w, (galley.size().y + 4.0).max(font_px * 1.3)),
+    )
+}
+
+/// Draws the outline and resize handle of a selected or edited text box.
+fn paint_text_box_outline(painter: &egui::Painter, outline: Rect) {
+    let stroke = Stroke::new(1.5_f32, Color32::from_rgb(0, 120, 215));
+    painter.rect_stroke(outline, 3.0, stroke, StrokeKind::Middle);
+    let grip = Rect::from_center_size(outline.right_center(), vec2(6.0, 14.0));
+    painter.rect(grip, 3.0, Color32::WHITE, stroke, StrokeKind::Middle);
+}
+
+/// Tests the right side of a text box outline, which changes its width.
+fn on_resize_edge(text_rect: Rect, pos: egui::Pos2) -> bool {
+    let outline = text_rect.expand(TEXT_BOX_FRAME);
+    (pos.x - outline.right()).abs() <= 7.0 && outline.y_range().contains(pos.y)
+}
+
+/// The edited or selected text box whose resize edge is under the pointer: its id (`None` for the
+/// one being edited) and its width.
+fn resize_target<'a>(
+    ui: &egui::Ui,
+    transform_of: impl Fn(usize) -> Option<&'a PageTransform>,
+    zoom: f32,
+    editing: Option<&EditingTextBox>,
+    selected: Option<&TextBox>,
+    pos: egui::Pos2,
+) -> Option<(Option<u64>, f32)> {
+    let hit = |page: usize, at: [f32; 2], text: &str, size: f32, width: f32| {
+        transform_of(page)
+            .is_some_and(|t| on_resize_edge(text_box_rect(ui, t, zoom, at, text, size, width), pos))
+    };
+    if let Some(e) = editing {
+        return hit(e.page, e.pos, &e.text, e.font_size, e.width)
+            .then_some((None, e.width.max(40.0)));
+    }
+    let tb = selected?;
+    hit(tb.page, tb.pos, &tb.text, tb.font_size, tb.width)
+        .then_some((Some(tb.id), tb.width.max(40.0)))
 }
 
 /// Tests whether the pointer is on a text box as the user sees it: the drawn text, or the whole
@@ -167,31 +225,34 @@ fn pointer_on_text_box(
     selected: Option<u64>,
     pos: egui::Pos2,
 ) -> bool {
+    let rect = text_box_rect(
+        ui,
+        transform,
+        zoom,
+        tb.pos,
+        &tb.text,
+        tb.font_size,
+        tb.width,
+    );
+    if selected == Some(tb.id) {
+        return rect.expand(TEXT_BOX_FRAME + 3.0).contains(pos);
+    }
     let font_px = (tb.font_size * zoom * PageTransform::DPI_SCALE).max(4.0);
-    let box_w = (tb.width * zoom * PageTransform::DPI_SCALE).max(40.0);
-    let color = Color32::from_rgb(tb.color.r, tb.color.g, tb.color.b);
     let galley = ui.fonts(|f| {
         f.layout(
             tb.text.clone(),
             egui::FontId::proportional(font_px),
-            color,
-            box_w,
+            Color32::BLACK,
+            rect.width(),
         )
     });
-    let height = (galley.size().y + 4.0).max(font_px * 1.3);
-    let width = if selected == Some(tb.id) {
-        box_w
-    } else {
-        galley.size().x
-    };
-    let origin = transform.canonical_to_screen(pos2(tb.pos[0], tb.pos[1]));
-    Rect::from_min_size(origin, vec2(width, height))
+    Rect::from_min_size(rect.min, vec2(galley.size().x, rect.height()))
         .expand(3.0)
         .contains(pos)
 }
 
 /// Helper to commit active text box editing. Returns true if annotations were modified.
-fn commit_active_text_box(
+pub fn commit_active_text_box(
     editing: &mut Option<EditingTextBox>,
     annotations: &mut DocumentAnnotations,
     undo_stack: &mut UndoStack,
@@ -249,6 +310,73 @@ fn commit_active_text_box(
     false
 }
 
+const PAGE_GAP: f32 = 16.0;
+
+/// Where every page sits in the scrollable area, in screen points.
+struct PageLayout {
+    content_width: f32,
+    total_height: f32,
+    page_rects: Vec<Rect>,
+}
+
+fn page_layout(
+    page_sizes: &[PageSize],
+    zoom: f32,
+    rotation: u16,
+    available_width: f32,
+) -> PageLayout {
+    let dims: Vec<egui::Vec2> = page_sizes
+        .iter()
+        .map(|size| PageTransform::new(*size, zoom, rotation, pos2(0.0, 0.0)).screen_size())
+        .collect();
+    let widest = dims.iter().fold(0.0_f32, |w, d| w.max(d.x));
+    let content_width = available_width.max(widest + 20.0);
+    let mut y = PAGE_GAP;
+    let page_rects = dims
+        .iter()
+        .map(|d| {
+            let x = ((content_width - d.x) / 2.0).max(10.0);
+            let rect = Rect::from_min_size(pos2(x, y), vec2(d.x, d.y));
+            y += d.y + PAGE_GAP;
+            rect
+        })
+        .collect();
+    PageLayout {
+        content_width,
+        total_height: y,
+        page_rects,
+    }
+}
+
+/// Scroll offset after a zoom that keeps the spot under `anchor` (relative to the viewport) in
+/// place. Gaps and side margins do not grow with the zoom, so the spot is tracked on its page.
+pub fn zoomed_scroll_offset(
+    page_sizes: &[PageSize],
+    rotation: u16,
+    available_width: f32,
+    (old_zoom, new_zoom): (f32, f32),
+    offset: egui::Vec2,
+    anchor: egui::Vec2,
+) -> egui::Vec2 {
+    let before = page_layout(page_sizes, old_zoom, rotation, available_width);
+    let after = page_layout(page_sizes, new_zoom, rotation, available_width);
+    let spot = (offset + anchor).to_pos2();
+    let idx = before
+        .page_rects
+        .partition_point(|r| r.min.y <= spot.y)
+        .saturating_sub(1);
+    let (Some(old), Some(new)) = (before.page_rects.get(idx), after.page_rects.get(idx)) else {
+        return offset;
+    };
+    let on_page = old.clamp(spot);
+    let moved = new.min + (on_page - old.min) * (new_zoom / old_zoom) + (spot - on_page);
+    let max_x = (after.content_width - available_width).max(0.0);
+    vec2(
+        (moved.x - anchor.x).clamp(0.0, max_x),
+        (moved.y - anchor.y).max(0.0),
+    )
+}
+
 /// Computes virtualized layout and paints intersecting pages (+1 prefetch).
 #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 pub fn render_viewer(
@@ -265,6 +393,7 @@ pub fn render_viewer(
     scroll_to_page: Option<usize>,
     scroll_delta_y: Option<f32>,
     set_scroll_offset_y: Option<f32>,
+    set_scroll_offset_x: Option<f32>,
     search_matches: &[SearchMatch],
     active_match_idx: Option<usize>,
     is_pinching: bool,
@@ -302,7 +431,7 @@ pub fn render_viewer(
     let mut render_requests = Vec::new();
     let mut text_requests = Vec::new();
     let mut annotations_changed = false;
-    let gap_y = 16.0;
+    let gap_y = PAGE_GAP;
     let page_count = page_sizes.len();
 
     if page_count == 0 {
@@ -311,42 +440,20 @@ pub fn render_viewer(
             requests: render_requests,
             text_requests,
             visible_viewport_height: 600.0,
-            current_scroll_offset_y: 0.0,
-            viewport_top: 0.0,
+            current_scroll_offset: egui::Vec2::ZERO,
+            viewport: Rect::NOTHING,
             action: None,
             annotations_changed: false,
+            text_style: None,
         };
     }
 
     let available_width = ui.available_width().max(100.0);
-
-    // Compute canonical page layout in content coordinates using PageTransform
-    let mut page_dims = Vec::with_capacity(page_count);
-    let mut max_page_w: f32 = 0.0;
-
-    for size in page_sizes {
-        let dummy_transform = PageTransform::new(*size, zoom, rotation, pos2(0.0, 0.0));
-        let screen_size = dummy_transform.screen_size();
-        let w = screen_size.x;
-        let h = screen_size.y;
-        if w > max_page_w {
-            max_page_w = w;
-        }
-        page_dims.push((w, h));
-    }
-
-    let content_width = available_width.max(max_page_w + 20.0);
-    let mut page_rects = Vec::with_capacity(page_count);
-    let mut cursor_y = gap_y;
-
-    for (w, h) in page_dims {
-        let x = ((content_width - w) / 2.0).max(10.0);
-        let rect = Rect::from_min_size(pos2(x, cursor_y), vec2(w, h));
-        page_rects.push(rect);
-        cursor_y += h + gap_y;
-    }
-
-    let total_height = cursor_y;
+    let PageLayout {
+        content_width,
+        total_height,
+        page_rects,
+    } = page_layout(page_sizes, zoom, rotation, available_width);
     let mut current_page = 1;
 
     let mut scroll_area = egui::ScrollArea::both()
@@ -364,8 +471,14 @@ pub fn render_viewer(
         scroll_area = scroll_area.vertical_scroll_offset(offset_y.clamp(0.0, total_height));
     }
 
+    if let Some(offset_x) = set_scroll_offset_x {
+        scroll_area = scroll_area.horizontal_scroll_offset(offset_x);
+    }
+
     let mut visible_viewport_height = 600.0;
-    let mut current_scroll_offset_y = 0.0;
+    let mut current_scroll_offset = egui::Vec2::ZERO;
+    // Outline of the text box that gets the small toolbar
+    let mut bar_anchor: Option<Rect> = None;
 
     struct VisiblePageTextInfo {
         page: usize,
@@ -378,7 +491,7 @@ pub fn render_viewer(
         ui.set_min_size(vec2(content_width, total_height));
 
         visible_viewport_height = viewport.height();
-        current_scroll_offset_y = viewport.min.y;
+        current_scroll_offset = viewport.min.to_vec2();
 
         // 1. Identify which pages intersect the viewport
         let mut first_visible = None;
@@ -535,18 +648,22 @@ pub fn render_viewer(
         }
 
         let mut clicked_inside_editing = false;
+        // The outline around the text being edited moves the box
+        let mut on_editing_frame = false;
         if let Some(ref etb) = *editing_text_box {
             if let Some(pos) = pointer_pos {
                 if let Some(info) = visible_info.iter().find(|i| i.page == etb.page) {
-                    let screen_top_left = info
-                        .transform
-                        .canonical_to_screen(pos2(etb.pos[0], etb.pos[1]));
-                    let screen_w = (etb.width * zoom * PageTransform::DPI_SCALE).max(40.0);
-                    let screen_h =
-                        (etb.estimated_height() * zoom * PageTransform::DPI_SCALE).max(36.0);
-                    let edit_screen_rect =
-                        Rect::from_min_size(screen_top_left, vec2(screen_w, screen_h));
-                    if edit_screen_rect.expand(8.0).contains(pos) {
+                    let rect = text_box_rect(
+                        ui,
+                        &info.transform,
+                        zoom,
+                        etb.pos,
+                        &etb.text,
+                        etb.font_size,
+                        etb.width,
+                    );
+                    on_editing_frame = rect.expand(TEXT_BOX_FRAME + 5.0).contains(pos);
+                    if rect.expand(2.0).contains(pos) {
                         clicked_inside_editing = true;
                     }
                 }
@@ -654,47 +771,27 @@ pub fn render_viewer(
                 } else {
                     // 1. Hover cursor
                     if !is_primary_down {
-                        let tol = 8.0 / (zoom * PageTransform::DPI_SCALE);
-                        let mut is_over_resize_handle = false;
-                        if let Some(ref etb) = *editing_text_box {
-                            if let Some(info) = visible_info.iter().find(|i| i.page == etb.page) {
-                                let can_pt = info.transform.screen_to_canonical(pos);
-                                if hit_test_resize_handle(
-                                    etb.pos,
-                                    etb.width,
-                                    etb.estimated_height(),
-                                    can_pt,
-                                    tol,
-                                ) {
-                                    is_over_resize_handle = true;
-                                }
-                            }
-                        }
-                        if !is_over_resize_handle {
-                            if let Some(sel_id) = *selected_text_box_id {
-                                if let Some(tb) =
-                                    annotations.text_boxes.iter().find(|tb| tb.id == sel_id)
-                                {
-                                    if let Some(info) =
-                                        visible_info.iter().find(|i| i.page == tb.page)
-                                    {
-                                        let can_pt = info.transform.screen_to_canonical(pos);
-                                        if hit_test_resize_handle(
-                                            tb.pos,
-                                            tb.width,
-                                            tb.estimated_height(),
-                                            can_pt,
-                                            tol,
-                                        ) {
-                                            is_over_resize_handle = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        let selected = annotations
+                            .text_boxes
+                            .iter()
+                            .find(|tb| *selected_text_box_id == Some(tb.id));
+                        let is_over_resize_handle = resize_target(
+                            ui,
+                            |page| {
+                                let info = visible_info.iter().find(|i| i.page == page);
+                                info.map(|i| &i.transform)
+                            },
+                            zoom,
+                            editing_text_box.as_ref(),
+                            selected,
+                            pos,
+                        )
+                        .is_some();
 
                         if is_over_resize_handle {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        } else if on_editing_frame && !clicked_inside_editing {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                         } else {
                             let mut cursor_handled = false;
                             for info in &visible_info {
@@ -716,7 +813,7 @@ pub fn render_viewer(
                                         break;
                                     }
                                     if active_tool == ActiveTool::Text {
-                                        ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
                                         break;
                                     }
                                     if active_tool == ActiveTool::Pen {
@@ -877,44 +974,21 @@ pub fn render_viewer(
 
                     // 3. Primary press down (single click):
                     if is_primary_pressed && !is_double_click {
-                        let tol = 8.0 / (zoom * PageTransform::DPI_SCALE);
-                        let mut hit_resize = None;
-                        if let Some(ref etb) = *editing_text_box {
-                            if let Some(info) = visible_info.iter().find(|i| i.page == etb.page) {
-                                let can_pt = info.transform.screen_to_canonical(pos);
-                                if hit_test_resize_handle(
-                                    etb.pos,
-                                    etb.width,
-                                    etb.estimated_height(),
-                                    can_pt,
-                                    tol,
-                                ) {
-                                    hit_resize = Some((None, etb.width.max(40.0)));
-                                }
-                            }
-                        }
-                        if hit_resize.is_none() {
-                            if let Some(sel_id) = *selected_text_box_id {
-                                if let Some(tb) =
-                                    annotations.text_boxes.iter().find(|tb| tb.id == sel_id)
-                                {
-                                    if let Some(info) =
-                                        visible_info.iter().find(|i| i.page == tb.page)
-                                    {
-                                        let can_pt = info.transform.screen_to_canonical(pos);
-                                        if hit_test_resize_handle(
-                                            tb.pos,
-                                            tb.width,
-                                            tb.estimated_height(),
-                                            can_pt,
-                                            tol,
-                                        ) {
-                                            hit_resize = Some((Some(sel_id), tb.width.max(40.0)));
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        let selected = annotations
+                            .text_boxes
+                            .iter()
+                            .find(|tb| *selected_text_box_id == Some(tb.id));
+                        let hit_resize = resize_target(
+                            ui,
+                            |page| {
+                                let info = visible_info.iter().find(|i| i.page == page);
+                                info.map(|i| &i.transform)
+                            },
+                            zoom,
+                            editing_text_box.as_ref(),
+                            selected,
+                            pos,
+                        );
 
                         if let Some((target, start_w)) = hit_resize {
                             *resizing_text_box = Some((target, pos, start_w));
@@ -922,6 +996,13 @@ pub fn render_viewer(
                             *drag_start = None;
                             ui.ctx().request_repaint();
                         } else if !clicked_inside_editing {
+                            // Clicking away finishes the current box; only the next click starts
+                            // another one
+                            let was_busy = match editing_text_box {
+                                Some(etb) => etb.id.is_some() || !etb.text.trim().is_empty(),
+                                None => selected_text_box_id.is_some(),
+                            };
+                            let edited_id = editing_text_box.as_ref().and_then(|etb| etb.id);
                             if commit_active_text_box(
                                 editing_text_box,
                                 annotations,
@@ -929,6 +1010,10 @@ pub fn render_viewer(
                                 annotations_dirty,
                             ) {
                                 annotations_changed = true;
+                            }
+                            if on_editing_frame && was_busy {
+                                *selected_text_box_id =
+                                    edited_id.or(annotations.text_boxes.last().map(|tb| tb.id));
                             }
 
                             *selection = None;
@@ -965,15 +1050,18 @@ pub fn render_viewer(
                                 *selected_text_box_id = None;
                                 *dragging_text_box = None;
 
-                                if active_tool == ActiveTool::Text {
+                                if active_tool == ActiveTool::Text && was_busy {
+                                    ui.ctx().request_repaint();
+                                } else if active_tool == ActiveTool::Text {
                                     for info in &visible_info {
                                         if info.screen_rect.contains(pos) {
                                             let can_pt = info.transform.screen_to_canonical(pos);
-                                            *editing_text_box = Some(EditingTextBox::new(
+                                            *editing_text_box = Some(EditingTextBox::at_click(
                                                 info.page,
                                                 [can_pt.x, can_pt.y],
                                                 text_font_size,
                                                 text_color,
+                                                page_sizes[info.page].width,
                                             ));
                                             ui.ctx().request_repaint();
                                             break;
@@ -1098,9 +1186,13 @@ pub fn render_viewer(
                                     let screen_delta = pos - start_screen_pos;
                                     let can_delta =
                                         info.transform.screen_to_canonical_delta(screen_delta);
+                                    // Part of the box always stays on the page, within reach
+                                    let page = &page_sizes[tb.page];
+                                    let max_x = (page.width - 24.0).max(0.0);
+                                    let max_y = (page.height - 16.0).max(0.0);
                                     tb.pos = [
-                                        start_can_pos[0] + can_delta.x,
-                                        start_can_pos[1] + can_delta.y,
+                                        (start_can_pos[0] + can_delta.x).clamp(0.0, max_x),
+                                        (start_can_pos[1] + can_delta.y).clamp(0.0, max_y),
                                     ];
                                     ui.ctx().request_repaint();
                                 }
@@ -1199,6 +1291,10 @@ pub fn render_viewer(
                                     undo_stack.push_modify_text_box(old_tb, tb.clone());
                                     annotations_changed = true;
                                     *annotations_dirty = true;
+                                    ui.ctx().request_repaint();
+                                } else if active_tool == ActiveTool::Text {
+                                    // A plain click with the text tool goes straight to typing
+                                    *editing_text_box = Some(EditingTextBox::from_existing(tb));
                                     ui.ctx().request_repaint();
                                 }
                             }
@@ -1661,22 +1757,22 @@ pub fn render_viewer(
                         let box_screen_rect =
                             Rect::from_min_size(screen_pos, vec2(screen_w, box_h));
 
+                        let outline = box_screen_rect.expand(TEXT_BOX_FRAME);
                         if is_selected || is_dragging || is_resizing {
-                            let stroke_col = Color32::from_rgb(0, 120, 215);
+                            paint_text_box_outline(&painter, outline);
+                            if !is_dragging && !is_resizing {
+                                bar_anchor = Some(outline);
+                            }
+                        } else if can_edit
+                            && matches!(active_tool, ActiveTool::None | ActiveTool::Text)
+                            && ui.rect_contains_pointer(box_screen_rect)
+                        {
+                            // Shows that this text can be picked up
                             painter.rect_stroke(
-                                box_screen_rect,
-                                2.0,
-                                Stroke::new(1.5_f32, stroke_col),
-                                StrokeKind::Outside,
-                            );
-
-                            let handle_center =
-                                pos2(box_screen_rect.right(), box_screen_rect.center().y);
-                            painter.circle(
-                                handle_center,
-                                4.5,
-                                Color32::WHITE,
-                                Stroke::new(1.5_f32, stroke_col),
+                                outline,
+                                3.0,
+                                Stroke::new(1.0_f32, Color32::from_rgb(120, 170, 220)),
+                                StrokeKind::Inside,
                             );
                         }
 
@@ -1688,65 +1784,54 @@ pub fn render_viewer(
                 // 7. Active inline EditingTextBox widget on this page
                 if let Some(ref mut etb) = *editing_text_box {
                     if etb.page == idx {
-                        let screen_top_left =
-                            transform.canonical_to_screen(pos2(etb.pos[0], etb.pos[1]));
-                        let screen_w = (etb.width * zoom * PageTransform::DPI_SCALE).max(40.0);
                         let screen_font_size =
                             (etb.font_size * zoom * PageTransform::DPI_SCALE).max(4.0);
                         let text_col = Color32::from_rgb(etb.color.r, etb.color.g, etb.color.b);
-                        let galley = painter.layout(
-                            if etb.text.is_empty() {
-                                " ".to_string()
-                            } else {
-                                etb.text.clone()
-                            },
-                            egui::FontId::proportional(screen_font_size),
-                            text_col,
-                            (screen_w - 8.0).max(10.0),
+                        let text_rect = text_box_rect(
+                            ui,
+                            &transform,
+                            zoom,
+                            etb.pos,
+                            &etb.text,
+                            etb.font_size,
+                            etb.width,
                         );
-                        let screen_h = (galley.size().y + 16.0).max(screen_font_size * 1.35 + 16.0);
-                        let edit_rect =
-                            Rect::from_min_size(screen_top_left, vec2(screen_w, screen_h));
-
+                        let outline = text_rect.expand(TEXT_BOX_FRAME);
                         painter.rect_filled(
-                            edit_rect,
+                            outline,
                             3.0,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 245),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 235),
                         );
-                        let stroke_col = Color32::from_rgb(0, 120, 215);
-                        painter.rect_stroke(
-                            edit_rect,
-                            3.0,
-                            Stroke::new(1.5_f32, stroke_col),
-                            StrokeKind::Outside,
-                        );
+                        paint_text_box_outline(&painter, outline);
+                        if resizing_text_box.is_none() {
+                            bar_anchor = Some(outline);
+                        }
 
-                        // Draw resize handle on right edge of editing text box
-                        let handle_center = pos2(edit_rect.right(), edit_rect.center().y);
-                        painter.circle(
-                            handle_center,
-                            4.5,
-                            Color32::WHITE,
-                            Stroke::new(1.5_f32, stroke_col),
-                        );
-
+                        // No margin, so the text does not move when editing starts or ends
                         let response = ui
                             .allocate_new_ui(
-                                egui::UiBuilder::new().max_rect(edit_rect.shrink(4.0)),
+                                egui::UiBuilder::new().max_rect(text_rect),
                                 |child_ui| {
                                     child_ui.add(
                                         egui::TextEdit::multiline(&mut etb.text)
+                                            .id(egui::Id::new("text_box_editor"))
                                             .font(egui::FontId::proportional(screen_font_size))
                                             .text_color(text_col)
                                             .frame(false)
-                                            .hint_text("Type text here...")
-                                            .desired_width(screen_w - 8.0),
+                                            .margin(egui::Margin::ZERO)
+                                            .desired_rows(1)
+                                            .hint_text(
+                                                egui::RichText::new("Type here")
+                                                    .color(Color32::from_gray(150)),
+                                            )
+                                            .desired_width(text_rect.width()),
                                     )
                                 },
                             )
                             .inner;
 
-                        if etb.is_new {
+                        // Typing also continues after using the small toolbar
+                        if etb.is_new || ui.memory(|m| m.focused().is_none()) {
                             response.request_focus();
                             etb.is_new = false;
                         }
@@ -1802,8 +1887,86 @@ pub fn render_viewer(
         }
     }
 
-    let viewport_top = scroll_output.inner_rect.top();
+    let viewport = Rect::from_min_size(
+        scroll_output.inner_rect.min,
+        vec2(available_width, scroll_output.inner_rect.height()),
+    );
     let autoscroll_delta = scroll_output.inner;
+
+    let mut text_style = None;
+    if let Some(anchor) = bar_anchor.filter(|a| can_edit && a.intersects(viewport)) {
+        let editing = editing_text_box.is_some();
+        let selected = annotations
+            .text_boxes
+            .iter()
+            .position(|tb| *selected_text_box_id == Some(tb.id));
+        let current = match (editing_text_box.as_ref(), selected) {
+            (Some(etb), _) => Some((etb.font_size, etb.color)),
+            (None, Some(i)) => {
+                let tb = &annotations.text_boxes[i];
+                Some((tb.font_size, tb.color))
+            }
+            (None, None) => None,
+        };
+        if let Some((old_size, old_color)) = current {
+            let (mut size, mut color) = (old_size, old_color);
+            let bar_action =
+                text_box_bar(ui.ctx(), anchor, viewport, editing, &mut size, &mut color);
+            if size != old_size || color != old_color {
+                text_style = Some((size, color));
+                if let Some(etb) = editing_text_box.as_mut() {
+                    etb.font_size = size;
+                    etb.color = color;
+                } else if let Some(i) = selected {
+                    let tb = &mut annotations.text_boxes[i];
+                    let old = tb.clone();
+                    tb.font_size = size;
+                    tb.color = color;
+                    undo_stack.push_modify_text_box(old, tb.clone());
+                    annotations_changed = true;
+                    *annotations_dirty = true;
+                }
+            }
+            match bar_action {
+                Some(BarAction::Edit) => {
+                    if let Some(i) = selected {
+                        *editing_text_box =
+                            Some(EditingTextBox::from_existing(&annotations.text_boxes[i]));
+                    }
+                }
+                Some(BarAction::Done) => {
+                    annotations_changed |= commit_active_text_box(
+                        editing_text_box,
+                        annotations,
+                        undo_stack,
+                        annotations_dirty,
+                    );
+                    *selected_text_box_id = None;
+                }
+                Some(BarAction::Delete) => {
+                    // An empty text deletes the box when it is committed
+                    if let Some(etb) = editing_text_box.as_mut() {
+                        etb.text.clear();
+                        annotations_changed |= commit_active_text_box(
+                            editing_text_box,
+                            annotations,
+                            undo_stack,
+                            annotations_dirty,
+                        );
+                    } else if let Some(i) = selected {
+                        undo_stack.push_delete_text_box(annotations.text_boxes.remove(i));
+                        annotations_changed = true;
+                        *annotations_dirty = true;
+                    }
+                    *selected_text_box_id = None;
+                }
+                None => {}
+            }
+            if bar_action.is_some() {
+                ui.ctx().request_repaint();
+            }
+        }
+    }
 
     // Apply combined keyboard delta or drag autoscroll delta
     let combined_delta = scroll_delta_y.unwrap_or(0.0) + autoscroll_delta;
@@ -1818,10 +1981,11 @@ pub fn render_viewer(
         requests: render_requests,
         text_requests,
         visible_viewport_height,
-        current_scroll_offset_y,
-        viewport_top,
+        current_scroll_offset,
+        viewport,
         action,
         annotations_changed,
+        text_style,
     }
 }
 
@@ -1933,6 +2097,44 @@ mod tests {
 
         // Verify content under cursor stays exactly under cursor
         assert!((content_after - new_offset - anchor_viewport_y).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_zoom_keeps_spot_under_pointer() {
+        // Scanned pages are often stored far larger than the window
+        for (page_w, page_h) in [(612.0, 792.0), (2480.0, 3508.0)] {
+            let sizes = vec![
+                PageSize {
+                    width: page_w,
+                    height: page_h
+                };
+                200
+            ];
+            let width = 1000.0;
+            let anchor = vec2(700.0, 300.0);
+            // Middle of page 151, deep enough that page gaps used to add up
+            let start = page_layout(&sizes, 1.0, 0, width).page_rects[150];
+            let mut offset = vec2(
+                (start.center().x - anchor.x).max(0.0),
+                start.center().y - anchor.y,
+            );
+            let spot = |zoom: f32, offset: egui::Vec2| {
+                let page = page_layout(&sizes, zoom, 0, width).page_rects[150];
+                (offset + anchor - page.min.to_vec2()) / page.size()
+            };
+            let before = spot(1.0, offset);
+            let mut zoom = 1.0;
+            for _ in 0..40 {
+                let next = zoom * 1.02;
+                offset = zoomed_scroll_offset(&sizes, 0, width, (zoom, next), offset, anchor);
+                zoom = next;
+            }
+            let after = spot(zoom, offset);
+            assert!((after.y - before.y).abs() < 0.001, "vertical drift");
+            if page_w > 2000.0 {
+                assert!((after.x - before.x).abs() < 0.001, "sideways drift");
+            }
+        }
     }
 
     #[test]
@@ -2055,55 +2257,14 @@ mod tests {
     }
 
     #[test]
-    fn test_hit_test_resize_handle() {
-        let pos = [100.0, 150.0];
-        let width = 180.0;
-        let height = 40.0;
-        let tol = 6.0;
-
-        // Exactly on right edge center -> must hit
-        let pt_on_handle = egui::pos2(280.0, 170.0);
-        assert!(hit_test_resize_handle(
-            pos,
-            width,
-            height,
-            pt_on_handle,
-            tol
-        ));
-
-        // Slightly to the left or right of right edge within tolerance -> must hit
-        let pt_near_edge = egui::pos2(284.0, 160.0);
-        assert!(hit_test_resize_handle(
-            pos,
-            width,
-            height,
-            pt_near_edge,
-            tol
-        ));
-
-        // Far outside horizontally -> must not hit
-        let pt_far_right = egui::pos2(295.0, 170.0);
-        assert!(!hit_test_resize_handle(
-            pos,
-            width,
-            height,
-            pt_far_right,
-            tol
-        ));
-
-        // Inside the box center -> must not hit resize handle (this is for dragging or typing, not resize)
-        let pt_box_center = egui::pos2(190.0, 170.0);
-        assert!(!hit_test_resize_handle(
-            pos,
-            width,
-            height,
-            pt_box_center,
-            tol
-        ));
-
-        // Outside vertically -> must not hit
-        let pt_above = egui::pos2(280.0, 130.0);
-        assert!(!hit_test_resize_handle(pos, width, height, pt_above, tol));
+    fn test_on_resize_edge() {
+        let text = Rect::from_min_size(pos2(100.0, 150.0), vec2(180.0, 40.0));
+        let edge = 280.0 + TEXT_BOX_FRAME;
+        assert!(on_resize_edge(text, pos2(edge, 170.0)));
+        assert!(on_resize_edge(text, pos2(edge + 4.0, 160.0)));
+        assert!(!on_resize_edge(text, pos2(edge + 15.0, 170.0)));
+        assert!(!on_resize_edge(text, pos2(190.0, 170.0)));
+        assert!(!on_resize_edge(text, pos2(edge, 130.0)));
     }
 
     #[test]

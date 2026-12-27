@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, UiBuilder, Vec2};
@@ -46,6 +47,25 @@ pub fn compute_tab_width(available_width: f32, tab_count: usize) -> f32 {
     let total_spacing = item_spacing * (tab_count.saturating_sub(1) as f32);
     let net_for_tabs = (tab_strip_available - total_spacing).max(0.0);
     (net_for_tabs / tab_count as f32).clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH)
+}
+
+/// Where each tab is drawn right now, so it can glide to its slot from wherever it is.
+#[derive(Clone, Default)]
+struct TabGlide {
+    /// Left edges relative to the tab strip, by tab id
+    left: HashMap<u64, f32>,
+    tab_w: f32,
+}
+
+/// Moves `current` toward `target`, fast at first and then settling. The result does not depend on
+/// the frame rate.
+fn glide(current: f32, target: f32, dt: f32) -> f32 {
+    let next = target + (current - target) * (-dt * 18.0).exp();
+    if (next - target).abs() < 0.4 {
+        target
+    } else {
+        next
+    }
 }
 
 /// Computes the horizontal target shift for tab `idx` when tab `src_idx` is dragged to `target_idx`.
@@ -125,6 +145,8 @@ pub fn truncate_filename(name: &str, max_len: usize) -> String {
 
 /// Information describing a tab to display in the tab bar.
 pub struct TabItem<'a> {
+    /// Stays the same when the tab moves
+    pub id: u64,
     pub title: &'a str,
     pub tooltip: &'a str,
     pub is_active: bool,
@@ -486,6 +508,8 @@ pub fn render_tab_bar(
     }
 
     let mut clicked_close_idx = None;
+    // Move that takes effect on the next frame: (from, to)
+    let mut dropped = None;
 
     // Detect drag start on primary button press
     if is_primary_pressed && clicked_close_idx.is_none() {
@@ -568,15 +592,10 @@ pub fn render_tab_bar(
                         from: drag.src_idx,
                         to: drag.target_idx,
                     });
+                    dropped = Some((drag.src_idx, drag.target_idx));
                 }
             } else if clicked_close_idx.is_none() && !tabs[drag.src_idx].is_active {
                 action = Some(TabBarAction::Select(drag.src_idx));
-            }
-
-            // Reset tab animation offsets immediately on drop
-            for tab in tabs.iter() {
-                let anim_id = egui::Id::new("tab_reorder_anim").with(tab.tooltip);
-                left_ui.ctx().animate_value_with_time(anim_id, 0.0, 0.0);
             }
         }
     }
@@ -585,314 +604,298 @@ pub fn render_tab_bar(
         .as_ref()
         .is_some_and(|d| !d.is_detaching && (d.current_pos - d.start_pos).length() > 4.0);
 
-    // Compute animated visual rectangles for all tabs
-    let mut visual_rects = Vec::with_capacity(tabs.len());
-    for i in 0..tabs.len() {
-        if is_dragging {
-            let drag = drag_state.as_ref().unwrap();
-            if i == drag.src_idx {
-                let drag_dx = drag.current_pos.x - drag.start_pos.x;
-                let min_dx = base_rects[0].left() - base_rects[drag.src_idx].left();
-                let max_dx = base_rects.last().map(|r| r.left()).unwrap_or(0.0)
-                    - base_rects[drag.src_idx].left();
-                let clamped_dx = drag_dx.clamp(min_dx, max_dx);
-                visual_rects.push(base_rects[drag.src_idx].translate(Vec2::new(clamped_dx, 0.0)));
-            } else {
-                let target_shift = compute_tab_reorder_shift(
-                    i,
-                    drag.src_idx,
-                    drag.target_idx,
-                    tab_w + tab_spacing,
-                );
-                let anim_id = egui::Id::new("tab_reorder_anim").with(tabs[i].tooltip);
-                let shift_x = left_ui
-                    .ctx()
-                    .animate_value_with_time(anim_id, target_shift, 0.16);
-                visual_rects.push(base_rects[i].translate(Vec2::new(shift_x, 0.0)));
-            }
-        } else {
-            visual_rects.push(base_rects[i]);
-        }
+    // Every tab glides toward its slot. The dragged one follows the pointer, and glides home from
+    // there when it is released.
+    let glide_id = egui::Id::new("tab_glide");
+    let mut state: TabGlide = left_ui
+        .ctx()
+        .data_mut(|d| d.remove_temp(glide_id))
+        .unwrap_or_default();
+    if state.tab_w != tab_w {
+        // The strip was resized: tabs must keep up with the window
+        state = TabGlide {
+            left: HashMap::new(),
+            tab_w,
+        };
     }
+    let dragged = drag_state.filter(|_| is_dragging);
+    let moving = dragged.map(|d| (d.src_idx, d.target_idx)).or(dropped);
+    let dt = left_ui.input(|i| i.stable_dt).min(0.05);
+    let mut left = HashMap::with_capacity(tabs.len());
+    let mut settled = true;
+    let mut visual_rects = Vec::with_capacity(tabs.len());
+    for (i, tab) in tabs.iter().enumerate() {
+        let base = base_rects[i].left() - strip_rect.left();
+        let target = match moving {
+            Some((src, to)) if src == i => base_rects[to].left() - strip_rect.left(),
+            Some((src, to)) => base + compute_tab_reorder_shift(i, src, to, tab_w + tab_spacing),
+            None => base,
+        };
+        let x = match dragged {
+            Some(d) if d.src_idx == i => (base + d.current_pos.x - d.start_pos.x)
+                .clamp(0.0, (total_tabs_width - tab_w).max(0.0)),
+            _ => glide(
+                state.left.get(&tab.id).copied().unwrap_or(target),
+                target,
+                dt,
+            ),
+        };
+        settled &= x == target;
+        left.insert(tab.id, x);
+        visual_rects.push(Rect::from_min_size(
+            strip_rect.min + Vec2::new(x, 0.0),
+            base_rects[i].size(),
+        ));
+    }
+    if !settled {
+        left_ui.ctx().request_repaint();
+    }
+    state.left = left;
+    left_ui.ctx().data_mut(|d| d.insert_temp(glide_id, state));
+
+    // How far each tab is lifted above the others, from 0 to 1
+    let lift: Vec<f32> = tabs
+        .iter()
+        .enumerate()
+        .map(|(i, tab)| {
+            let held = dragged.is_some_and(|d| d.src_idx == i);
+            let id = egui::Id::new("tab_lift").with(tab.id);
+            left_ui.ctx().animate_bool_with_time(id, held, 0.18)
+        })
+        .collect();
 
     // Helper to render one tab at its visual rect
-    let mut render_tab = |ui: &mut egui::Ui,
-                          idx: usize,
-                          tab: &TabItem<'_>,
-                          visual_rect: Rect,
-                          is_being_dragged: bool| {
-        let bg_color = if tab.is_active {
-            palette.tab_active_bg
-        } else {
-            palette.tab_inactive_bg
-        };
-
-        let text_color = if tab.is_active {
-            palette.text_primary
-        } else {
-            palette.text_secondary
-        };
-
-        let inner_margin_x = if tab_w < 80.0 {
-            4
-        } else if tab_w < 130.0 {
-            6
-        } else {
-            8
-        };
-        let item_spacing_x = if tab_w < 80.0 { 3.0 } else { 5.0 };
-        let show_close = tab_w >= 70.0 || tab.is_active;
-
-        let tab_frame = egui::Frame::new()
-            .fill(if is_being_dragged {
-                palette.bg_panel_hover
+    let mut render_tab =
+        |ui: &mut egui::Ui, idx: usize, tab: &TabItem<'_>, visual_rect: Rect, lift: f32| {
+            let bg_color = if tab.is_active {
+                palette.tab_active_bg
             } else {
-                bg_color
-            })
-            .corner_radius(Theme::TAB_RADIUS)
-            .inner_margin(egui::Margin::symmetric(inner_margin_x, 5));
+                palette.tab_inactive_bg
+            };
 
-        let tab_inner_w = (tab_w - (inner_margin_x * 2) as f32).max(12.0);
+            let text_color = if tab.is_active {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            };
 
-        if is_being_dragged {
-            ui.painter().rect_filled(
-                visual_rect.translate(Vec2::new(0.0, 2.0)),
-                Theme::TAB_RADIUS,
-                Color32::from_black_alpha(60),
-            );
-        }
+            let inner_margin_x = if tab_w < 80.0 {
+                4
+            } else if tab_w < 130.0 {
+                6
+            } else {
+                8
+            };
+            let item_spacing_x = if tab_w < 80.0 { 3.0 } else { 5.0 };
+            let show_close = tab_w >= 70.0 || tab.is_active;
 
-        let mut tab_child_ui = ui.new_child(
-            UiBuilder::new()
-                .max_rect(visual_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        tab_child_ui.style_mut().interaction.selectable_labels = false;
+            let tab_frame = egui::Frame::new()
+                .fill(bg_color.lerp_to_gamma(palette.bg_panel_hover, lift))
+                .corner_radius(Theme::TAB_RADIUS)
+                .inner_margin(egui::Margin::symmetric(inner_margin_x, 5));
 
-        let tab_response = tab_frame.show(&mut tab_child_ui, |tab_ui| {
-            tab_ui.set_width(tab_inner_w);
-            tab_ui.set_height(row_height - 6.0);
-            let inner_rect = tab_ui.max_rect();
+            let tab_inner_w = (tab_w - (inner_margin_x * 2) as f32).max(12.0);
 
-            // 1. Close tab button (anchored on far right end)
-            let close_rect = Rect::from_center_size(
-                Pos2::new(inner_rect.right() - 9.0, inner_rect.center().y),
-                Vec2::new(18.0, 18.0),
-            );
-            if show_close {
-                let close_id = tab_ui.id().with(("tab_close_btn", idx));
-                let c_resp = tab_ui
-                    .interact(close_rect, close_id, Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Close tab (Ctrl+W)");
-
-                let c_hovered = c_resp.hovered();
-                let (btn_bg, cross_col) = if c_hovered {
-                    (Theme::CLOSE_RED, Color32::WHITE)
-                } else if tab.is_active {
-                    (Color32::TRANSPARENT, palette.icon_fg)
-                } else {
-                    (Color32::TRANSPARENT, palette.text_muted)
+            if lift > 0.0 {
+                let shadow = egui::epaint::Shadow {
+                    offset: [0, 2],
+                    blur: 14,
+                    spread: 0,
+                    color: Color32::from_black_alpha((120.0 * lift) as u8),
                 };
+                ui.painter()
+                    .add(shadow.as_shape(visual_rect, Theme::TAB_RADIUS));
+            }
 
-                if btn_bg != Color32::TRANSPARENT {
+            let mut tab_child_ui = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(visual_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            tab_child_ui.style_mut().interaction.selectable_labels = false;
+
+            let tab_response = tab_frame.show(&mut tab_child_ui, |tab_ui| {
+                tab_ui.set_width(tab_inner_w);
+                tab_ui.set_height(row_height - 6.0);
+                let inner_rect = tab_ui.max_rect();
+
+                // 1. Close tab button (anchored on far right end)
+                let close_rect = Rect::from_center_size(
+                    Pos2::new(inner_rect.right() - 9.0, inner_rect.center().y),
+                    Vec2::new(18.0, 18.0),
+                );
+                if show_close {
+                    let close_id = tab_ui.id().with(("tab_close_btn", idx));
+                    let c_resp = tab_ui
+                        .interact(close_rect, close_id, Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Close tab (Ctrl+W)");
+
+                    let c_hovered = c_resp.hovered();
+                    let (btn_bg, cross_col) = if c_hovered {
+                        (Theme::CLOSE_RED, Color32::WHITE)
+                    } else if tab.is_active {
+                        (Color32::TRANSPARENT, palette.icon_fg)
+                    } else {
+                        (Color32::TRANSPARENT, palette.text_muted)
+                    };
+
+                    if btn_bg != Color32::TRANSPARENT {
+                        tab_ui
+                            .painter()
+                            .rect_filled(close_rect, CornerRadius::same(4), btn_bg);
+                    }
+
+                    let center = close_rect.center();
+                    let half = 3.5_f32;
+                    let cross_stroke = Stroke::new(1.2_f32, cross_col);
+                    tab_ui.painter().line_segment(
+                        [
+                            Pos2::new(center.x - half, center.y - half),
+                            Pos2::new(center.x + half, center.y + half),
+                        ],
+                        cross_stroke,
+                    );
+                    tab_ui.painter().line_segment(
+                        [
+                            Pos2::new(center.x - half, center.y + half),
+                            Pos2::new(center.x + half, center.y - half),
+                        ],
+                        cross_stroke,
+                    );
+
+                    if c_resp.clicked() {
+                        clicked_close_idx = Some(idx);
+                    }
+                }
+
+                // 2. Unsaved changes dot badge
+                let dot_right = if show_close {
+                    close_rect.left() - 3.0
+                } else {
+                    inner_rect.right() - 2.0
+                };
+                let dot_center = Pos2::new(dot_right - 4.0, inner_rect.center().y);
+                if tab.is_dirty {
                     tab_ui
                         .painter()
-                        .rect_filled(close_rect, CornerRadius::same(4), btn_bg);
+                        .circle_filled(dot_center, 2.8, Color32::from_rgb(0, 120, 212));
                 }
 
-                let center = close_rect.center();
-                let half = 3.5_f32;
-                let cross_stroke = Stroke::new(1.2_f32, cross_col);
-                tab_ui.painter().line_segment(
-                    [
-                        Pos2::new(center.x - half, center.y - half),
-                        Pos2::new(center.x + half, center.y + half),
-                    ],
-                    cross_stroke,
+                // 3. Document icon / Loading spinner / Settings gear
+                let icon_w = 14.0;
+                let icon_rect = Rect::from_center_size(
+                    Pos2::new(inner_rect.left() + icon_w * 0.5, inner_rect.center().y),
+                    Vec2::new(icon_w, 16.0),
                 );
-                tab_ui.painter().line_segment(
-                    [
-                        Pos2::new(center.x - half, center.y + half),
-                        Pos2::new(center.x + half, center.y - half),
-                    ],
-                    cross_stroke,
-                );
-
-                if c_resp.clicked() {
-                    clicked_close_idx = Some(idx);
-                }
-            }
-
-            // 2. Unsaved changes dot badge
-            let dot_right = if show_close {
-                close_rect.left() - 3.0
-            } else {
-                inner_rect.right() - 2.0
-            };
-            let dot_center = Pos2::new(dot_right - 4.0, inner_rect.center().y);
-            if tab.is_dirty {
-                tab_ui
-                    .painter()
-                    .circle_filled(dot_center, 2.8, Color32::from_rgb(0, 120, 212));
-            }
-
-            // 3. Document icon / Loading spinner / Settings gear
-            let icon_w = 14.0;
-            let icon_rect = Rect::from_center_size(
-                Pos2::new(inner_rect.left() + icon_w * 0.5, inner_rect.center().y),
-                Vec2::new(icon_w, 16.0),
-            );
-            if tab.is_loading {
-                let spinner_rect =
-                    Rect::from_center_size(icon_rect.center(), Vec2::new(14.0, 14.0));
-                let mut spinner_ui =
-                    tab_ui.new_child(UiBuilder::new().max_rect(spinner_rect).layout(
-                        egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-                    ));
-                spinner_ui.spinner();
-            } else if tab.is_settings {
-                let icon_col = if tab.is_active {
-                    Color32::from_rgb(0, 160, 255)
+                if tab.is_loading {
+                    let spinner_rect =
+                        Rect::from_center_size(icon_rect.center(), Vec2::new(14.0, 14.0));
+                    let mut spinner_ui =
+                        tab_ui.new_child(UiBuilder::new().max_rect(spinner_rect).layout(
+                            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                        ));
+                    spinner_ui.spinner();
+                } else if tab.is_settings {
+                    let icon_col = if tab.is_active {
+                        Color32::from_rgb(0, 160, 255)
+                    } else {
+                        Color32::from_rgb(160, 160, 165)
+                    };
+                    crate::ui::icons::paint_gear(tab_ui.painter(), icon_rect, icon_col);
                 } else {
-                    Color32::from_rgb(160, 160, 165)
+                    paint_pdf_icon(tab_ui, icon_rect, tab.is_active);
+                }
+
+                // 4. Document title (NEVER selectable, never I-beam)
+                let title_left = icon_rect.right() + item_spacing_x;
+                let title_right = if tab.is_dirty {
+                    dot_center.x - 7.0
+                } else if show_close {
+                    close_rect.left() - 4.0
+                } else {
+                    inner_rect.right()
                 };
-                crate::ui::icons::paint_gear(tab_ui.painter(), icon_rect, icon_col);
-            } else {
-                paint_pdf_icon(tab_ui, icon_rect, tab.is_active);
-            }
+                let title_avail_w = (title_right - title_left).max(0.0);
+                let max_title_chars = (title_avail_w / 6.8).floor() as usize;
 
-            // 4. Document title (NEVER selectable, never I-beam)
-            let title_left = icon_rect.right() + item_spacing_x;
-            let title_right = if tab.is_dirty {
-                dot_center.x - 7.0
-            } else if show_close {
-                close_rect.left() - 4.0
-            } else {
-                inner_rect.right()
-            };
-            let title_avail_w = (title_right - title_left).max(0.0);
-            let max_title_chars = (title_avail_w / 6.8).floor() as usize;
-
-            if max_title_chars >= 3 {
-                let truncated_title = truncate_filename(tab.title, max_title_chars);
-                let title_rect = Rect::from_min_max(
-                    Pos2::new(title_left, inner_rect.top()),
-                    Pos2::new(title_right, inner_rect.bottom()),
-                );
-                let mut title_ui = tab_ui.new_child(
-                    UiBuilder::new()
-                        .max_rect(title_rect)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                );
-                let mut title_label = egui::RichText::new(&truncated_title)
-                    .color(text_color)
-                    .size(12.0);
-                if tab.is_dormant && !tab.is_active {
-                    title_label = title_label.color(palette.text_muted).italics();
+                if max_title_chars >= 3 {
+                    let truncated_title = truncate_filename(tab.title, max_title_chars);
+                    let title_rect = Rect::from_min_max(
+                        Pos2::new(title_left, inner_rect.top()),
+                        Pos2::new(title_right, inner_rect.bottom()),
+                    );
+                    let mut title_ui = tab_ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(title_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    let mut title_label = egui::RichText::new(&truncated_title)
+                        .color(text_color)
+                        .size(12.0);
+                    if tab.is_dormant && !tab.is_active {
+                        title_label = title_label.color(palette.text_muted).italics();
+                    }
+                    title_ui.add(egui::Label::new(title_label).selectable(false));
                 }
-                title_ui.add(egui::Label::new(title_label).selectable(false));
-            }
-        });
+            });
 
-        // Top accent line
-        if tab.is_active || is_being_dragged {
-            let accent_line = Rect::from_min_size(
-                Pos2::new(visual_rect.left(), visual_rect.top()),
-                Vec2::new(visual_rect.width(), 2.0),
-            );
-            ui.painter().rect_filled(
-                accent_line,
-                CornerRadius {
-                    nw: 4,
-                    ne: 4,
-                    sw: 0,
-                    se: 0,
-                },
-                if is_being_dragged {
-                    Color32::from_rgb(0, 160, 255)
-                } else {
-                    Theme::TAB_INDICATOR
-                },
-            );
-        }
-
-        // Outline feedback
-        if is_being_dragged {
-            ui.painter().rect_stroke(
-                visual_rect,
-                Theme::TAB_RADIUS,
-                Stroke::new(1.5_f32, Color32::from_rgb(0, 160, 255)),
-                StrokeKind::Inside,
-            );
-        } else {
-            let is_tab_hovered = pointer_pos.is_some_and(|p| visual_rect.contains(p));
-            if is_tab_hovered && !tab.is_active {
-                let hover_frame = visual_rect.shrink(0.5);
-                ui.painter().rect_stroke(
-                    hover_frame,
-                    Theme::TAB_RADIUS,
-                    Stroke::new(1.0_f32, palette.border_subtle),
-                    StrokeKind::Inside,
+            // Top accent line
+            if tab.is_active {
+                let accent_line = Rect::from_min_size(
+                    Pos2::new(visual_rect.left(), visual_rect.top()),
+                    Vec2::new(visual_rect.width(), 2.0),
+                );
+                ui.painter().rect_filled(
+                    accent_line,
+                    CornerRadius {
+                        nw: 4,
+                        ne: 4,
+                        sw: 0,
+                        se: 0,
+                    },
+                    Theme::TAB_INDICATOR,
                 );
             }
 
-            if is_tab_hovered {
-                if !is_dragging {
+            // Hover feedback, not while tabs are moving
+            if !is_dragging {
+                let is_tab_hovered = pointer_pos.is_some_and(|p| visual_rect.contains(p));
+                if is_tab_hovered && !tab.is_active {
+                    let hover_frame = visual_rect.shrink(0.5);
+                    ui.painter().rect_stroke(
+                        hover_frame,
+                        Theme::TAB_RADIUS,
+                        Stroke::new(1.0_f32, palette.border_subtle),
+                        StrokeKind::Inside,
+                    );
+                }
+
+                if is_tab_hovered {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                let tip = if tab.is_dormant && !tab.is_active {
-                    format!(
-                        "{} (Sleeping tab to save memory — click to wake)",
-                        tab.tooltip
-                    )
-                } else {
-                    tab.tooltip.to_string()
-                };
-                tab_response.response.on_hover_text(tip);
+                    let tip = if tab.is_dormant && !tab.is_active {
+                        format!(
+                            "{} (Sleeping tab to save memory — click to wake)",
+                            tab.tooltip
+                        )
+                    } else {
+                        tab.tooltip.to_string()
+                    };
+                    tab_response.response.on_hover_text(tip);
 
-                if is_middle_clicked {
-                    action = Some(TabBarAction::Close(idx));
+                    if is_middle_clicked {
+                        action = Some(TabBarAction::Close(idx));
+                    }
                 }
             }
-        }
-    };
+        };
 
-    // Render tabs in visual order
-    if is_dragging {
-        let drag = drag_state.as_ref().unwrap();
-        // Drop slot indicator placeholder
-        if drag.target_idx < base_rects.len() {
-            let target_slot_rect = base_rects[drag.target_idx];
-            left_ui.painter().rect_stroke(
-                target_slot_rect.shrink(1.0),
-                Theme::TAB_RADIUS,
-                Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(0, 160, 255, 90)),
-                StrokeKind::Inside,
-            );
-        }
-
-        // 1. Draw non-dragged tabs (sliding underneath)
+    // Lifted tabs are drawn last, above the ones sliding underneath
+    for above in [false, true] {
         for (idx, tab) in tabs.iter().enumerate() {
-            if idx == drag.src_idx {
-                continue;
+            if (lift[idx] > 0.0) == above {
+                render_tab(&mut left_ui, idx, tab, visual_rects[idx], lift[idx]);
             }
-            render_tab(&mut left_ui, idx, tab, visual_rects[idx], false);
-        }
-
-        // 2. Draw dragged tab last (floating above)
-        if let Some(tab) = tabs.get(drag.src_idx) {
-            render_tab(
-                &mut left_ui,
-                drag.src_idx,
-                tab,
-                visual_rects[drag.src_idx],
-                true,
-            );
-        }
-    } else {
-        for (idx, tab) in tabs.iter().enumerate() {
-            render_tab(&mut left_ui, idx, tab, visual_rects[idx], false);
         }
     }
 
@@ -1033,6 +1036,15 @@ pub fn render_tab_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_glide_settles_and_ignores_frame_rate() {
+        let run = |steps: usize, dt: f32| (0..steps).fold(200.0, |x, _| glide(x, 0.0, dt));
+        // The same 0.1 seconds at 60 and at 240 frames per second
+        assert!((run(6, 1.0 / 60.0) - run(24, 1.0 / 240.0)).abs() < 0.5);
+        assert_eq!(run(40, 1.0 / 60.0), 0.0);
+        assert!(glide(200.0, 0.0, 1.0 / 60.0) > 0.0);
+    }
 
     #[test]
     fn test_truncate_short_filename() {

@@ -1622,3 +1622,21 @@
   2. Acrobat-style layout: sidebar with Open file, Recent and Starred; list with Opened, Page and Size columns; list or grid view, remembered in settings.
   3. Pinned documents are now called Starred and have their own view, so they no longer move to the top of Recent.
 - **Tests:** 144 passing.
+
+---
+
+## v2.4.0 — Real Memory Savings, Text Tool & New Preferences
+- **Status:** Completed
+- **Done:**
+  1. Memory audit: sleeping tabs unloaded their documents, but glibc kept the freed memory. The worker now returns it when idle. Three files open, then all asleep: 422 MB before, 119 MB after (software-rendered test session).
+  2. Zooming keeps the spot under the pointer still in both directions. Pages wider than the window, such as scans, no longer slide sideways, and page gaps no longer add drift deep in a document.
+  3. Fullscreen shows a cross at the top edge to leave it.
+  4. Preferences: categories, switches and sliders. Changes apply at once; each page can restore its defaults.
+  5. New minimal About box and pen icon.
+  6. Tabs glide to their slots from wherever they are, including after a drop or when a tab closes.
+  7. Text tool: small toolbar next to the text, click to edit, clicking away no longer starts another box, `Esc` keeps the text, boxes stay on the page.
+  8. Saved text boxes were filled boxes with tiny black text in other PDF apps. They are now saved as stamps holding real, colored text (Helvetica, or the system Bengali font for other scripts), upright on rotated pages and still editable in Verso Reader. Older `/FreeText` boxes are still read and are converted on save.
+- **Tests:** 150 passing.
+- **Manual Verification Checklist:**
+  - [x] Zoom on a large scanned page with Ctrl + scroll, fullscreen cross, text tool, tab dragging, Preferences and About, in a headless GNOME session.
+  - [ ] Pinch zoom on a real touchpad with a scanned PDF.

@@ -12,14 +12,16 @@ use crate::pdf::types::{
 use crate::pdf::{start_worker, Command, Event, PageTransform};
 use crate::settings::Settings;
 use crate::ui::findbar::{render_find_bar, FindBarAction, FindState};
-use crate::ui::icons::{render_adobe_button, render_adobe_checkbox};
+use crate::ui::icons::render_adobe_button;
 use crate::ui::pathbar::{parse_pdf_path, PathBar, PathBarAction};
 use crate::ui::recents::{RecentAction, RecentDocs};
+use crate::ui::settings_tab::settings_page;
 use crate::ui::sidebar_toc::render_sidebar_toc;
 use crate::ui::tabbar::{render_tab_bar, TabBarAction, TabItem};
 use crate::ui::toolbar::{ActiveTool, Toolbar, ToolbarAction, ToolbarProps};
 use crate::ui::viewer::{
-    compute_match_scroll_offset, render_viewer, ContextMenuState, PageRenderRequest, ViewerAction,
+    commit_active_text_box, compute_match_scroll_offset, render_viewer, zoomed_scroll_offset,
+    ContextMenuState, PageRenderRequest, ViewerAction,
 };
 
 /// State of an open PDF document tab.
@@ -39,6 +41,7 @@ pub struct PdfTab {
     pub pending_set_scroll_offset_y: Option<f32>,
     pub last_viewport_height: f32,
     pub last_viewport_top: f32,
+    pub h_scroll: HorizontalScroll,
     pub last_scroll_offset_y: f32,
     pub is_loading: bool,
     pub loading_message: String,
@@ -240,6 +243,15 @@ pub struct PendingCloseConfirmation {
     pub doc_title: String,
 }
 
+/// Horizontal scroll position, needed to keep a zoom centered on pages wider than the window.
+#[derive(Debug, Clone, Default)]
+pub struct HorizontalScroll {
+    pub offset: f32,
+    pub viewport_left: f32,
+    pub viewport_width: f32,
+    pub pending: Option<f32>,
+}
+
 /// System metrics tracking memory and CPU usage for F3 debug stats.
 #[derive(Debug, Clone)]
 pub struct SystemMetrics {
@@ -355,7 +367,7 @@ pub struct PdfViewApp {
     pub reading_history: crate::settings::ReadingHistory,
     pub last_session_save: Option<Instant>,
     pub session_restored: bool,
-    pub settings_saved_toast: Option<Instant>,
+    pub settings_unsaved: bool,
     /// Problem the user must see, shown until dismissed.
     pub notice: Option<String>,
     /// Close the window as soon as all running saves succeed.
@@ -460,7 +472,7 @@ impl PdfViewApp {
             reading_history,
             last_session_save: None,
             session_restored: false,
-            settings_saved_toast: None,
+            settings_unsaved: false,
             notice: None,
             close_window_after_saves: false,
             recents: RecentDocs::default(),
@@ -527,6 +539,7 @@ impl PdfViewApp {
             pending_set_scroll_offset_y: None,
             last_viewport_height: 600.0,
             last_viewport_top: 0.0,
+            h_scroll: HorizontalScroll::default(),
             last_scroll_offset_y: 0.0,
             is_loading: false,
             loading_message: String::new(),
@@ -680,6 +693,7 @@ impl PdfViewApp {
             pending_set_scroll_offset_y,
             last_viewport_height: 600.0,
             last_viewport_top: 0.0,
+            h_scroll: HorizontalScroll::default(),
             last_scroll_offset_y: 0.0,
             is_loading: true,
             loading_message: format!("Opening {}...", path.display()),
@@ -963,11 +977,33 @@ impl PdfViewApp {
         }
     }
 
+    /// Keeps the text being typed in a tab. Returns true if a text box was open.
+    fn finish_text_edit(&mut self, index: usize) -> bool {
+        let Some(Tab::Pdf(tab)) = self.tabs.get_mut(index) else {
+            return false;
+        };
+        if tab.editing_text_box.is_none() {
+            return false;
+        }
+        if commit_active_text_box(
+            &mut tab.editing_text_box,
+            &mut tab.annotations,
+            &mut tab.undo_stack,
+            &mut tab.annotations_dirty,
+        ) {
+            tab.has_unsaved_changes = true;
+            tab.last_annotation_change = Some(Instant::now());
+        }
+        tab.selected_text_box_id = None;
+        true
+    }
+
     /// Requests closing the tab at index. If it has unsaved changes, presents a confirmation modal.
     pub fn close_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
         }
+        self.finish_text_edit(index);
 
         if let Tab::Pdf(ref tab) = self.tabs[index] {
             if tab.save_in_progress {
@@ -1357,26 +1393,38 @@ impl PdfViewApp {
         }
     }
 
-    /// Changes the zoom factor on the active tab, scaling around a specified screen anchor point.
-    pub fn apply_zoom(&mut self, new_zoom: f32, anchor_viewport_y: Option<f32>) {
+    /// Sets the zoom, keeping the spot under `pointer` still, or the center of the view if the
+    /// pointer is elsewhere.
+    pub fn apply_zoom(&mut self, new_zoom: f32, pointer: Option<egui::Pos2>) {
         let active_idx = self.active_tab_idx;
         if let Some(Tab::Pdf(tab)) = self.tabs.get_mut(active_idx) {
             let clamped = new_zoom.clamp(0.10, 8.0);
             if (clamped - tab.zoom).abs() < 1e-4 {
                 return;
             }
+            let old_zoom = std::mem::replace(&mut tab.zoom, clamped);
 
-            let old_zoom = tab.zoom;
-            tab.zoom = clamped;
-
-            let anchor_y = anchor_viewport_y.unwrap_or(tab.last_viewport_height * 0.5);
-            let content_before = tab.last_scroll_offset_y + anchor_y;
-            let ratio = tab.zoom / old_zoom;
-            let content_after = content_before * ratio;
-            let new_offset = (content_after - anchor_y).max(0.0);
-            tab.last_scroll_offset_y = new_offset;
-            tab.scroll_offset_y = new_offset;
-            tab.pending_set_scroll_offset_y = Some(new_offset);
+            let viewport = egui::Rect::from_min_size(
+                egui::pos2(tab.h_scroll.viewport_left, tab.last_viewport_top),
+                egui::vec2(tab.h_scroll.viewport_width, tab.last_viewport_height),
+            );
+            let anchor = pointer
+                .filter(|p| viewport.contains(*p))
+                .unwrap_or(viewport.center());
+            let offset = zoomed_scroll_offset(
+                &tab.page_sizes,
+                tab.rotation,
+                viewport.width().max(100.0),
+                (old_zoom, clamped),
+                egui::vec2(tab.h_scroll.offset, tab.last_scroll_offset_y),
+                anchor - viewport.min,
+            );
+            // Several zoom steps can arrive in one frame, so the next one starts from here
+            tab.last_scroll_offset_y = offset.y;
+            tab.scroll_offset_y = offset.y;
+            tab.pending_set_scroll_offset_y = Some(offset.y);
+            tab.h_scroll.offset = offset.x;
+            tab.h_scroll.pending = Some(offset.x);
 
             self.render_generation += 1;
             self.pending_render_requests.clear();
@@ -1549,6 +1597,9 @@ impl PdfViewApp {
     /// Moves window closing forward: ask about the next unsaved tab, wait for running saves,
     /// or report true when it is safe to close.
     fn advance_window_close(&mut self) -> bool {
+        for index in 0..self.tabs.len() {
+            self.finish_text_edit(index);
+        }
         self.pending_close_confirm = None;
         self.close_window_after_saves = false;
         if let Some((idx, title)) = self.next_unsaved_tab() {
@@ -1721,19 +1772,9 @@ impl eframe::App for PdfViewApp {
                         self.pinch_active = true;
                         self.pinch_last_active = Some(Instant::now());
                         if (scale_factor - 1.0).abs() > 0.0001 {
-                            let anchor_y = self.active_pdf_tab().and_then(|tab| {
-                                ctx.input(|i| i.pointer.hover_pos()).map(|p| {
-                                    if p.y >= tab.last_viewport_top
-                                        && p.y <= tab.last_viewport_top + tab.last_viewport_height
-                                    {
-                                        p.y - tab.last_viewport_top
-                                    } else {
-                                        tab.last_viewport_height * 0.5
-                                    }
-                                })
-                            });
+                            let pointer = ctx.input(|i| i.pointer.hover_pos());
                             let current_zoom = self.active_pdf_tab().map(|t| t.zoom).unwrap_or(1.0);
-                            self.apply_zoom(current_zoom * scale_factor as f32, anchor_y);
+                            self.apply_zoom(current_zoom * scale_factor as f32, pointer);
                         }
                     }
                     crate::platform::wayland::WaylandPinchEvent::End => {
@@ -1751,24 +1792,13 @@ impl eframe::App for PdfViewApp {
             self.pinch_active = true;
             self.pinch_last_active = Some(Instant::now());
             if (egui_pinch_delta - 1.0).abs() > 0.001 {
-                let anchor_y = self.active_pdf_tab().and_then(|tab| {
-                    ctx.input(|i| {
-                        i.multi_touch()
-                            .map(|t| t.center_pos.y)
-                            .or_else(|| i.pointer.hover_pos().map(|p| p.y))
-                    })
-                    .map(|py| {
-                        if py >= tab.last_viewport_top
-                            && py <= tab.last_viewport_top + tab.last_viewport_height
-                        {
-                            py - tab.last_viewport_top
-                        } else {
-                            tab.last_viewport_height * 0.5
-                        }
-                    })
+                let pointer = ctx.input(|i| {
+                    i.multi_touch()
+                        .map(|t| t.center_pos)
+                        .or_else(|| i.pointer.hover_pos())
                 });
                 let current_zoom = self.active_pdf_tab().map(|t| t.zoom).unwrap_or(1.0);
-                self.apply_zoom(current_zoom * egui_pinch_delta, anchor_y);
+                self.apply_zoom(current_zoom * egui_pinch_delta, pointer);
             }
         }
 
@@ -1818,7 +1848,10 @@ impl eframe::App for PdfViewApp {
         if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
             self.toggle_fullscreen(ctx);
         }
-        if self.is_fullscreen && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // Esc first finishes the text being typed, and only then does anything else
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let finished_text = escape && self.finish_text_edit(self.active_tab_idx);
+        if self.is_fullscreen && escape && !finished_text {
             self.toggle_fullscreen(ctx);
         }
 
@@ -2021,11 +2054,9 @@ impl eframe::App for PdfViewApp {
         }
 
         // Close context menu / Find bar / clear selection shortcut: Esc (when not in fullscreen)
-        if !self.is_fullscreen && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !self.is_fullscreen && escape && !finished_text {
             if let Some(tab) = self.active_pdf_tab_mut() {
-                if tab.editing_text_box.is_some() {
-                    tab.editing_text_box = None;
-                } else if tab.selected_text_box_id.is_some() {
+                if tab.selected_text_box_id.is_some() {
                     tab.selected_text_box_id = None;
                 } else if tab.context_menu.is_some() {
                     tab.context_menu = None;
@@ -2062,19 +2093,9 @@ impl eframe::App for PdfViewApp {
                     i.smooth_scroll_delta = egui::Vec2::ZERO;
                 });
                 let factor = (scroll_delta * 0.003).clamp(-0.25, 0.25).exp();
-                let anchor_y = self.active_pdf_tab().and_then(|tab| {
-                    ctx.input(|i| i.pointer.hover_pos()).map(|p| {
-                        if p.y >= tab.last_viewport_top
-                            && p.y <= tab.last_viewport_top + tab.last_viewport_height
-                        {
-                            p.y - tab.last_viewport_top
-                        } else {
-                            tab.last_viewport_height * 0.5
-                        }
-                    })
-                });
+                let pointer = ctx.input(|i| i.pointer.hover_pos());
                 let current_zoom = self.active_pdf_tab().map(|t| t.zoom).unwrap_or(1.0);
-                self.apply_zoom(current_zoom * factor, anchor_y);
+                self.apply_zoom(current_zoom * factor, pointer);
             }
 
             if ctx.input(|i| i.key_pressed(egui::Key::Equals)) {
@@ -2635,6 +2656,7 @@ impl eframe::App for PdfViewApp {
                         .enumerate()
                         .map(|(idx, t)| match t {
                             Tab::Pdf(pdf) => TabItem {
+                                id: pdf.doc_id,
                                 title: &pdf.title,
                                 tooltip: pdf.path.to_str().unwrap_or(&pdf.title),
                                 is_active: idx == self.active_tab_idx,
@@ -2644,6 +2666,7 @@ impl eframe::App for PdfViewApp {
                                 is_dormant: pdf.is_dormant,
                             },
                             Tab::Settings => TabItem {
+                                id: DocId::MAX,
                                 title: "Preferences",
                                 tooltip: "Preferences",
                                 is_active: idx == self.active_tab_idx,
@@ -3279,6 +3302,34 @@ impl eframe::App for PdfViewApp {
             }
         }
 
+        if self.is_fullscreen {
+            let screen = ctx.screen_rect();
+            let id = egui::Id::new("fullscreen_exit");
+            // Appears at the top edge and stays while the pointer is near it
+            let was_open = ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+            let reach = if was_open { 110.0 } else { 24.0 };
+            let open = ctx
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| p.y <= screen.top() + reach);
+            ctx.data_mut(|d| d.insert_temp(id, open));
+            let shown = ctx.animate_bool_with_time(id.with("slide"), open, 0.18);
+            if shown > 0.0 {
+                let mut exit = false;
+                egui::Area::new(id)
+                    .order(egui::Order::Foreground)
+                    .anchor(
+                        egui::Align2::CENTER_TOP,
+                        egui::vec2(0.0, 18.0 - 70.0 * (1.0 - shown)),
+                    )
+                    .show(ctx, |ui| {
+                        exit = crate::ui::icons::fullscreen_exit_button(ui).clicked();
+                    });
+                if exit {
+                    self.toggle_fullscreen(ctx);
+                }
+            }
+        }
+
         // Fullscreen Floating Left-Edge Quick-Toolbar
         // Appears when mouse reaches middle portion of the left screen edge
         if self.is_fullscreen {
@@ -3563,6 +3614,7 @@ impl eframe::App for PdfViewApp {
                         scroll_to_page: Option<usize>,
                         scroll_delta: Option<f32>,
                         set_scroll: Option<f32>,
+                        set_scroll_x: Option<f32>,
                         search_matches: Vec<SearchMatch>,
                         active_match_idx: Option<usize>,
                         selection: Option<TextSelection>,
@@ -3606,6 +3658,7 @@ impl eframe::App for PdfViewApp {
                                 scroll_to_page: tab.pending_scroll_to_page.take(),
                                 scroll_delta: tab.pending_scroll_delta_y.take(),
                                 set_scroll: tab.pending_set_scroll_offset_y.take(),
+                                set_scroll_x: tab.h_scroll.pending.take(),
                                 search_matches: tab.find_state.matches.clone(),
                                 active_match_idx: tab.find_state.current_match_idx,
                                 selection: tab.selection,
@@ -3719,6 +3772,7 @@ impl eframe::App for PdfViewApp {
                         scroll_to_page,
                         scroll_delta,
                         set_scroll,
+                        set_scroll_x,
                         search_matches,
                         active_match_idx,
                         mut selection,
@@ -3750,6 +3804,7 @@ impl eframe::App for PdfViewApp {
                             scroll_to_page,
                             scroll_delta,
                             set_scroll,
+                            set_scroll_x,
                             &search_matches,
                             active_match_idx,
                             is_pinching,
@@ -3830,16 +3885,16 @@ impl eframe::App for PdfViewApp {
                                     }
                                 }
                                 ViewerAction::AddTextNote(page, can_pos) => {
-                                    editing_text_box = Some(crate::annotations::EditingTextBox {
-                                        id: None,
-                                        page,
-                                        pos: can_pos,
-                                        text: String::new(),
-                                        font_size: self.settings.text_font_size,
-                                        color: self.settings.text_color,
-                                        width: 180.0,
-                                        is_new: true,
-                                    });
+                                    let page_width =
+                                        page_sizes.get(page).map_or(612.0, |p| p.width);
+                                    editing_text_box =
+                                        Some(crate::annotations::EditingTextBox::at_click(
+                                            page,
+                                            can_pos,
+                                            self.settings.text_font_size,
+                                            self.settings.text_color,
+                                            page_width,
+                                        ));
                                     ctx.request_repaint();
                                 }
                                 ViewerAction::SelectAllDocument => {
@@ -3872,9 +3927,12 @@ impl eframe::App for PdfViewApp {
                         if let Some(Tab::Pdf(tab)) = self.tabs.get_mut(self.active_tab_idx) {
                             tab.current_page = output.current_page;
                             tab.last_viewport_height = output.visible_viewport_height;
-                            tab.last_viewport_top = output.viewport_top;
-                            tab.last_scroll_offset_y = output.current_scroll_offset_y;
-                            tab.scroll_offset_y = output.current_scroll_offset_y;
+                            tab.last_viewport_top = output.viewport.top();
+                            tab.last_scroll_offset_y = output.current_scroll_offset.y;
+                            tab.scroll_offset_y = output.current_scroll_offset.y;
+                            tab.h_scroll.offset = output.current_scroll_offset.x;
+                            tab.h_scroll.viewport_left = output.viewport.left();
+                            tab.h_scroll.viewport_width = output.viewport.width();
                             tab.selection = selection;
                             tab.drag_start = drag_start;
                             tab.context_menu = context_menu;
@@ -3901,6 +3959,12 @@ impl eframe::App for PdfViewApp {
                             }
                         }
 
+                        if let Some((size, color)) = output.text_style {
+                            self.settings.text_font_size = size;
+                            self.settings.text_color = color;
+                            let _ = self.settings.save();
+                        }
+
                         if output.annotations_changed {
                             self.sync_annotations(doc_id);
                         }
@@ -3918,585 +3982,25 @@ impl eframe::App for PdfViewApp {
                         });
                     }
                     ActiveTabState::Settings => {
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            ui.vertical_centered(|ui| {
-                                ui.set_max_width(620.0);
-                                ui.add_space(20.0);
-                                ui.heading(
-                                    egui::RichText::new("Preferences").size(22.0).strong(),
-                                );
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Customize appearance, scroll sensitivity, default annotations, and memory cache budget.",
-                                    )
-                                    .color(palette.text_muted)
-                                    .size(12.5),
-                                );
-                                ui.add_space(16.0);
-
-                                // Customize visuals so the slider groove line/track behind the thumb is prominently visible
-                                let mut slider_style = (*ui.ctx().style()).clone();
-                                if is_dark {
-                                    slider_style.visuals.widgets.inactive.bg_fill =
-                                        egui::Color32::from_rgb(45, 45, 52);
-                                    slider_style.visuals.widgets.inactive.bg_stroke =
-                                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(85, 85, 95));
-                                    slider_style.visuals.widgets.hovered.bg_fill =
-                                        egui::Color32::from_rgb(55, 55, 64);
-                                    slider_style.visuals.widgets.hovered.bg_stroke =
-                                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(115, 115, 130));
-                                    slider_style.visuals.widgets.active.bg_fill =
-                                        egui::Color32::from_rgb(60, 60, 72);
-                                    slider_style.visuals.widgets.active.bg_stroke =
-                                        egui::Stroke::new(1.5_f32, crate::ui::theme::Theme::TAB_INDICATOR);
-                                } else {
-                                    slider_style.visuals.widgets.inactive.bg_fill =
-                                        egui::Color32::from_rgb(220, 224, 230);
-                                    slider_style.visuals.widgets.inactive.bg_stroke =
-                                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(190, 195, 205));
-                                    slider_style.visuals.widgets.hovered.bg_fill =
-                                        egui::Color32::from_rgb(210, 215, 222);
-                                    slider_style.visuals.widgets.hovered.bg_stroke =
-                                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(160, 168, 180));
-                                    slider_style.visuals.widgets.active.bg_fill =
-                                        egui::Color32::from_rgb(200, 205, 215);
-                                    slider_style.visuals.widgets.active.bg_stroke =
-                                        egui::Stroke::new(1.5_f32, crate::ui::theme::Theme::TAB_INDICATOR);
-                                }
-                                ui.set_style(slider_style);
-
-                                let card_w = 580.0;
-
-                                // Section 1: Appearance & Theme
-                                egui::Frame::NONE
-                                    .fill(palette.card_bg)
-                                    .stroke(egui::Stroke::new(
-                                        1.0_f32,
-                                        palette.card_border,
-                                    ))
-                                    .corner_radius(crate::ui::theme::Theme::RADIUS)
-                                    .inner_margin(egui::Margin::symmetric(20, 16))
-                                    .show(ui, |ui| {
-                                        ui.set_width(card_w);
-                                        ui.label(
-                                            egui::RichText::new("Appearance & Theme")
-                                                .strong()
-                                                .size(14.0),
-                                        );
-                                        ui.add_space(10.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label("Application theme:");
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    let themes = [
-                                                        (crate::settings::ThemePreference::System, "💻 System"),
-                                                        (crate::settings::ThemePreference::Light, "☀️ Light"),
-                                                        (crate::settings::ThemePreference::Dark, "🌙 Dark"),
-                                                    ];
-                                                    for (theme_opt, label) in themes {
-                                                        let is_selected = self.draft_settings.theme == theme_opt;
-                                                        let (btn_fill, stroke_col, text_col) = if is_selected {
-                                                            if is_dark {
-                                                                (
-                                                                    egui::Color32::from_rgb(0, 100, 185),
-                                                                    egui::Color32::from_rgb(0, 125, 230),
-                                                                    egui::Color32::WHITE,
-                                                                )
-                                                            } else {
-                                                                (
-                                                                    egui::Color32::from_rgb(220, 235, 255),
-                                                                    egui::Color32::from_rgb(0, 106, 220),
-                                                                    egui::Color32::from_rgb(0, 85, 180),
-                                                                )
-                                                            }
-                                                        } else {
-                                                            (
-                                                                egui::Color32::TRANSPARENT,
-                                                                palette.card_border,
-                                                                palette.text_secondary,
-                                                            )
-                                                        };
-
-                                                        let btn = egui::Button::new(
-                                                            egui::RichText::new(label)
-                                                                .size(13.0)
-                                                                .color(text_col)
-                                                                .strong(),
-                                                        )
-                                                        .fill(btn_fill)
-                                                        .stroke(egui::Stroke::new(1.0_f32, stroke_col))
-                                                        .corner_radius(crate::ui::theme::Theme::RADIUS)
-                                                        .min_size(egui::vec2(88.0, 30.0));
-
-                                                        if ui
-                                                            .add(btn)
-                                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                            .clicked()
-                                                        {
-                                                            self.draft_settings.theme = theme_opt;
-                                                            ctx.request_repaint();
-                                                        }
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    });
-
-                                ui.add_space(14.0);
-
-                                // Section 2: Scrolling & Touchpad
-                                egui::Frame::NONE
-                                    .fill(palette.card_bg)
-                                    .stroke(egui::Stroke::new(
-                                        1.0_f32,
-                                        palette.card_border,
-                                    ))
-                                    .corner_radius(crate::ui::theme::Theme::RADIUS)
-                                    .inner_margin(egui::Margin::symmetric(20, 16))
-                                    .show(ui, |ui| {
-                                        ui.set_width(card_w);
-                                        ui.label(
-                                            egui::RichText::new("Scrolling & Touchpad")
-                                                .strong()
-                                                .size(14.0),
-                                        );
-                                        ui.add_space(10.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label("Touchpad scroll speed multiplier:");
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.add(
-                                                        egui::Slider::new(
-                                                            &mut self.draft_settings.touchpad_scroll_speed,
-                                                            1.0..=8.0,
-                                                        )
-                                                        .text("x")
-                                                        .step_by(0.5),
-                                                    );
-                                                },
-                                            );
-                                        });
-                                        ui.add_space(8.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label("Mouse wheel scroll speed:");
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.add(
-                                                        egui::Slider::new(
-                                                            &mut self.draft_settings.mouse_wheel_speed,
-                                                            0.5..=4.0,
-                                                        )
-                                                        .text("x")
-                                                        .step_by(0.25),
-                                                    );
-                                                },
-                                            );
-                                        });
-                                    });
-
-                                ui.add_space(14.0);
-
-                                // Section 3: Default Annotations
-                                egui::Frame::NONE
-                                    .fill(palette.card_bg)
-                                    .stroke(egui::Stroke::new(
-                                        1.0_f32,
-                                        palette.card_border,
-                                    ))
-                                    .corner_radius(crate::ui::theme::Theme::RADIUS)
-                                    .inner_margin(egui::Margin::symmetric(20, 16))
-                                    .show(ui, |ui| {
-                                        ui.set_width(card_w);
-                                        ui.label(
-                                            egui::RichText::new("Default Annotation Settings")
-                                                .strong()
-                                                .size(14.0),
-                                        );
-                                        ui.add_space(10.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label("Highlighter thickness:");
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.add(
-                                                        egui::Slider::new(
-                                                            &mut self.draft_settings.highlighter_thickness,
-                                                            0.25..=1.0,
-                                                        )
-                                                        .custom_formatter(|n, _| {
-                                                            format!("{:.0}%", n * 100.0)
-                                                        }),
-                                                    );
-                                                },
-                                            );
-                                        });
-                                        ui.add_space(10.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label("Highlighter color swatch:");
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    for &color in crate::annotations::PRESET_HIGHLIGHT_COLORS.iter().rev() {
-                                                        let is_sel = self.draft_settings.highlighter_color == color;
-                                                        let (rect, resp) = ui.allocate_exact_size(
-                                                            egui::vec2(22.0, 22.0),
-                                                            egui::Sense::click(),
-                                                        );
-                                                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                                        let fill = egui::Color32::from_rgb(color.r, color.g, color.b);
-                                                        ui.painter().rect_filled(rect, egui::CornerRadius::same(4), fill);
-                                                        if is_sel {
-                                                            let stroke_col = if is_dark { egui::Color32::WHITE } else { egui::Color32::BLACK };
-                                                            ui.painter().rect_stroke(
-                                                                rect,
-                                                                egui::CornerRadius::same(4),
-                                                                egui::Stroke::new(2.0_f32, stroke_col),
-                                                                egui::StrokeKind::Outside,
-                                                            );
-                                                        }
-                                                        if resp.clicked() {
-                                                            self.draft_settings.highlighter_color = color;
-                                                        }
-                                                    }
-                                                },
-                                            );
-                                        });
-                                        ui.add_space(10.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label("Pen ink color swatch:");
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    for &color in crate::annotations::PRESET_PEN_COLORS.iter().rev() {
-                                                        let is_sel = self.draft_settings.pen_color == color;
-                                                        let (rect, resp) = ui.allocate_exact_size(
-                                                            egui::vec2(22.0, 22.0),
-                                                            egui::Sense::click(),
-                                                        );
-                                                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                                        let fill = egui::Color32::from_rgb(color.r, color.g, color.b);
-                                                        ui.painter().rect_filled(rect, egui::CornerRadius::same(4), fill);
-                                                        if color.r > 240 && color.g > 240 && color.b > 240 {
-                                                            ui.painter().rect_stroke(
-                                                                rect,
-                                                                egui::CornerRadius::same(4),
-                                                                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(120)),
-                                                                egui::StrokeKind::Inside,
-                                                            );
-                                                        }
-                                                        if is_sel {
-                                                            let stroke_col = if is_dark { egui::Color32::WHITE } else { egui::Color32::from_rgb(0, 160, 255) };
-                                                            ui.painter().rect_stroke(
-                                                                rect,
-                                                                egui::CornerRadius::same(4),
-                                                                egui::Stroke::new(2.0_f32, stroke_col),
-                                                                egui::StrokeKind::Outside,
-                                                            );
-                                                        }
-                                                        if resp.clicked() {
-                                                            self.draft_settings.pen_color = color;
-                                                        }
-                                                    }
-                                                },
-                                            );
-                                        });
-                                        ui.add_space(10.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label("Pen stroke thickness:");
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.add(
-                                                        egui::Slider::new(
-                                                            &mut self.draft_settings.pen_thickness,
-                                                            1.0..=12.0,
-                                                        )
-                                                        .text("pt"),
-                                                    );
-                                                },
-                                            );
-                                        });
-                                        ui.add_space(10.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label("Text tool font size:");
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.add(
-                                                        egui::Slider::new(
-                                                            &mut self.draft_settings.text_font_size,
-                                                            6.0..=36.0,
-                                                        )
-                                                        .text("pt"),
-                                                    );
-                                                },
-                                            );
-                                        });
-                                    });
-
-                                ui.add_space(14.0);
-
-                                // Section 4: Performance & Memory Cache
-                                egui::Frame::NONE
-                                    .fill(palette.card_bg)
-                                    .stroke(egui::Stroke::new(
-                                        1.0_f32,
-                                        palette.card_border,
-                                    ))
-                                    .corner_radius(crate::ui::theme::Theme::RADIUS)
-                                    .inner_margin(egui::Margin::symmetric(20, 16))
-                                    .show(ui, |ui| {
-                                        ui.set_width(card_w);
-                                        ui.label(
-                                            egui::RichText::new("Performance & Memory")
-                                                .strong()
-                                                .size(14.0),
-                                        );
-                                        ui.add_space(10.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label("Texture cache memory budget:");
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.add(
-                                                        egui::Slider::new(
-                                                            &mut self.draft_settings.cache_size_mb,
-                                                            50..=500,
-                                                        )
-                                                        .text("MB")
-                                                        .step_by(25.0),
-                                                    );
-                                                },
-                                            );
-                                        });
-                                        ui.add_space(8.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label("Background tab inactivity timeout:");
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.add(
-                                                        egui::Slider::new(
-                                                            &mut self
-                                                                .draft_settings
-                                                                .inactivity_timeout_mins,
-                                                            0..=30,
-                                                        )
-                                                        .custom_formatter(|n, _| {
-                                                            if n <= 0.0 {
-                                                                "Never (disabled)".to_string()
-                                                            } else if (n - 1.0).abs() < 0.1 {
-                                                                "1 min".to_string()
-                                                            } else {
-                                                                format!("{:.0} mins", n)
-                                                            }
-                                                        })
-                                                        .step_by(1.0),
-                                                    );
-                                                },
-                                            );
-                                        });
-                                    });
-
-                                ui.add_space(14.0);
-
-                                // Section 5: Startup & Session
-                                egui::Frame::NONE
-                                    .fill(palette.card_bg)
-                                    .stroke(egui::Stroke::new(
-                                        1.0_f32,
-                                        palette.card_border,
-                                    ))
-                                    .corner_radius(crate::ui::theme::Theme::RADIUS)
-                                    .inner_margin(egui::Margin::symmetric(20, 16))
-                                    .show(ui, |ui| {
-                                        ui.set_width(card_w);
-                                        ui.label(
-                                            egui::RichText::new("Startup & Session")
-                                                .strong()
-                                                .size(14.0),
-                                        );
-                                        ui.add_space(10.0);
-                                        ui.horizontal(|ui| {
-                                            let label_resp = ui
-                                                .add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(
-                                                            "Restore open tabs on startup",
-                                                        )
-                                                        .size(13.0),
-                                                    )
-                                                    .sense(egui::Sense::click()),
-                                                )
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-
-                                            let _box_resp = ui
-                                                .with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Center),
-                                                    |ui| {
-                                                        render_adobe_checkbox(
-                                                            ui,
-                                                            &mut self.draft_settings.restore_session,
-                                                        )
-                                                    },
-                                                )
-                                                .inner;
-
-                                            if label_resp.clicked() {
-                                                self.draft_settings.restore_session =
-                                                    !self.draft_settings.restore_session;
-                                            }
-                                        });
-                                        ui.add_space(10.0);
-                                        ui.horizontal(|ui| {
-                                            let label_resp = ui
-                                                .add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(
-                                                            "Remember last read page and position per document",
-                                                        )
-                                                        .size(13.0),
-                                                    )
-                                                    .sense(egui::Sense::click()),
-                                                )
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-
-                                            let _box_resp = ui
-                                                .with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Center),
-                                                    |ui| {
-                                                        render_adobe_checkbox(
-                                                            ui,
-                                                            &mut self
-                                                                .draft_settings
-                                                                .remember_reading_position,
-                                                        )
-                                                    },
-                                                )
-                                                .inner;
-
-                                            if label_resp.clicked() {
-                                                self.draft_settings.remember_reading_position =
-                                                    !self.draft_settings.remember_reading_position;
-                                            }
-                                        });
-                                    });
-
-                                ui.add_space(14.0);
-
-                                // Section 6: About Verso Reader
-                                egui::Frame::NONE
-                                    .fill(palette.card_bg)
-                                    .stroke(egui::Stroke::new(
-                                        1.0_f32,
-                                        palette.card_border,
-                                    ))
-                                    .corner_radius(crate::ui::theme::Theme::RADIUS)
-                                    .inner_margin(egui::Margin::symmetric(20, 16))
-                                    .show(ui, |ui| {
-                                        ui.set_width(card_w);
-                                        ui.label(
-                                            egui::RichText::new("About Verso Reader")
-                                                .strong()
-                                                .size(14.0),
-                                        );
-                                        ui.add_space(8.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    "Tell me when a new version is available (asks GitHub at startup)",
-                                                )
-                                                .size(13.0),
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    render_adobe_checkbox(
-                                                        ui,
-                                                        &mut self.draft_settings.check_for_updates,
-                                                    )
-                                                },
-                                            );
-                                        });
-                                        ui.add_space(8.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    concat!("Verso Reader ", env!("CARGO_PKG_VERSION"), " "),
-                                                )
-                                                .color(palette.text_secondary)
-                                                .size(12.0),
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if render_adobe_button(ui, "About Info", false).clicked() {
-                                                        self.show_about_modal = true;
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    });
-
-                                ui.add_space(20.0);
-
-                                // Action Buttons: Modern Adobe-styled Save and Cancel buttons
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(12.0, 0.0);
-
-                                    if render_adobe_button(ui, "Save Preferences", true).clicked() {
-                                        self.settings = self.draft_settings.clone();
-                                        let _ = self.settings.save();
-                                        self.cache.set_max_bytes(self.settings.cache_size_mb * 1024 * 1024);
-                                        self.save_session_and_history();
-                                        self.settings_saved_toast = Some(Instant::now());
-                                        ctx.request_repaint();
-                                    }
-
-                                    if crate::ui::icons::render_adobe_button_variant(
-                                        ui,
-                                        "Cancel",
-                                        crate::ui::icons::AdobeButtonVariant::Destructive,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.draft_settings = self.settings.clone();
-                                        if self.tabs.len() > 1 {
-                                            let target = if self.active_tab_idx > 0 {
-                                                self.active_tab_idx - 1
-                                            } else {
-                                                1
-                                            };
-                                            self.switch_to_tab(target);
-                                        }
-                                        ctx.request_repaint();
-                                    }
-
-                                    if let Some(t) = self.settings_saved_toast {
-                                        if t.elapsed() < Duration::from_secs(3) {
-                                            let toast_col = if is_dark {
-                                                egui::Color32::from_rgb(0, 220, 130)
-                                            } else {
-                                                egui::Color32::from_rgb(0, 140, 70)
-                                            };
-                                            ui.add_space(8.0);
-                                            ui.label(
-                                                egui::RichText::new("Preferences saved successfully!")
-                                                    .color(toast_col)
-                                                    .size(13.0),
-                                            );
-                                        } else {
-                                            self.settings_saved_toast = None;
-                                        }
-                                    }
-                                });
-                                ui.add_space(24.0);
-                            });
-                        });
+                        self.metrics.update();
+                        ui.ctx().request_repaint_after(Duration::from_secs(2));
+                        let mut edited = self.settings.clone();
+                        if settings_page(ui, &mut edited, &palette, self.metrics.rss_mb) {
+                            self.show_about_modal = true;
+                        }
+                        if edited != self.settings {
+                            self.draft_settings = edited.clone();
+                            self.settings = edited;
+                            self.cache
+                                .set_max_bytes(self.settings.cache_size_mb * 1024 * 1024);
+                            self.settings_unsaved = true;
+                            ctx.request_repaint();
+                        }
+                        // A slider changes on every frame while dragged; write the file once after
+                        if self.settings_unsaved && !ctx.input(|i| i.pointer.any_down()) {
+                            self.settings_unsaved = false;
+                            let _ = self.settings.save();
+                        }
                     }
                     ActiveTabState::None => {
                         ui.vertical_centered(|ui| {
@@ -4822,131 +4326,8 @@ impl eframe::App for PdfViewApp {
         }
 
         // About Dialog Modal
-        if self.show_about_modal {
-            let mut close_about = false;
-            egui::Modal::new(egui::Id::new("verso_about_modal"))
-                .backdrop_color(egui::Color32::from_black_alpha(if is_dark { 175 } else { 100 }))
-                .show(ctx, |ui| {
-                    ui.set_width(430.0);
-
-                    egui::Frame::NONE
-                        .fill(palette.card_bg)
-                        .stroke(egui::Stroke::new(1.0_f32, palette.card_border))
-                        .corner_radius(crate::ui::theme::Theme::RADIUS)
-                        .inner_margin(egui::Margin::symmetric(22, 18))
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(0.0, 10.0);
-
-                            // Header row: Logo, Titles, and close button
-                            ui.horizontal(|ui| {
-                                let (icon_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(34.0, 34.0),
-                                    egui::Sense::hover(),
-                                );
-                                crate::ui::icons::paint_verso_logo(ui.painter(), icon_rect);
-                                ui.add_space(10.0);
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("Verso Reader")
-                                            .strong()
-                                            .size(19.0)
-                                            .color(palette.text_primary),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(
-                                            concat!("Version ", env!("CARGO_PKG_VERSION"), " • Minimalist PDF Reader"),
-                                        )
-                                        .color(palette.text_muted)
-                                        .size(12.0),
-                                    );
-                                });
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let close_btn = crate::ui::icons::render_icon_button(
-                                            ui,
-                                            egui::vec2(26.0, 26.0),
-                                            false,
-                                            true,
-                                            "Close (Esc)",
-                                            crate::ui::icons::paint_close,
-                                        );
-                                        if close_btn.clicked() {
-                                            close_about = true;
-                                        }
-                                    },
-                                );
-                            });
-
-                            ui.add_space(2.0);
-                            ui.separator();
-                            ui.add_space(2.0);
-
-                            ui.label(
-                                egui::RichText::new(
-                                    "Verso Reader is a project inspired by the need for a lightweight, fast, and distraction-free PDF reading experience. It is designed to provide essential features for reading and annotating PDF documents without the bloat of larger applications. Shudhu kajer jinish e ache, behuda kichu nai.",
-                                )
-                                .size(12.5)
-                                .color(palette.text_secondary),
-                            );
-
-                            ui.add_space(6.0);
-
-                            // Structured Info Card
-                            egui::Frame::NONE
-                                .fill(palette.bg_surface)
-                                .stroke(egui::Stroke::new(
-                                    1.0_f32,
-                                    palette.card_border,
-                                ))
-                                .corner_radius(crate::ui::theme::Theme::RADIUS)
-                                .inner_margin(egui::Margin::symmetric(14, 12))
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 7.0);
-
-                                    let mut render_info_row = |key: &str, val: &str| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(key)
-                                                    .strong()
-                                                    .size(12.5)
-                                                    .color(palette.text_muted),
-                                            );
-                                            ui.add_space(8.0);
-                                            ui.label(
-                                                egui::RichText::new(val)
-                                                    .size(12.5)
-                                                    .color(palette.text_primary),
-                                            );
-                                        });
-                                    };
-
-                                    render_info_row("Developer:", "Mohammed Alim Uddin");
-                                    render_info_row(
-                                        "Institution:",
-                                        "BUET (Bangladesh University of Engineering and Technology)",
-                                    );
-                                    render_info_row("Framework:", "Rust • egui • eframe (Glow)");
-                                    render_info_row("PDFEngine:", "Google Pdfium (libpdfium.so)");
-                                });
-
-                            ui.add_space(8.0);
-
-                            // Action button footer: modern Adobe-styled Close button
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if render_adobe_button(ui, "Close", true).clicked() {
-                                        close_about = true;
-                                    }
-                                },
-                            );
-                        });
-                });
-
-            if close_about || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.show_about_modal = false;
-            }
+        if self.show_about_modal && crate::ui::about::about_box(ctx, &palette) {
+            self.show_about_modal = false;
         }
     }
 
@@ -5016,7 +4397,7 @@ mod tests {
             reading_history: crate::settings::ReadingHistory::default(),
             last_session_save: None,
             session_restored: true,
-            settings_saved_toast: None,
+            settings_unsaved: false,
             notice: None,
             close_window_after_saves: false,
             recents: RecentDocs::default(),
@@ -5052,6 +4433,7 @@ mod tests {
             pending_set_scroll_offset_y: None,
             last_viewport_height: 600.0,
             last_viewport_top: 0.0,
+            h_scroll: HorizontalScroll::default(),
             last_scroll_offset_y: 0.0,
             is_loading: false,
             loading_message: String::new(),
@@ -5158,7 +4540,7 @@ mod tests {
             reading_history: crate::settings::ReadingHistory::default(),
             last_session_save: None,
             session_restored: true,
-            settings_saved_toast: None,
+            settings_unsaved: false,
             notice: None,
             close_window_after_saves: false,
             recents: RecentDocs::default(),
@@ -5229,6 +4611,7 @@ mod tests {
             pending_set_scroll_offset_y: None,
             last_viewport_height: 600.0,
             last_viewport_top: 0.0,
+            h_scroll: HorizontalScroll::default(),
             last_scroll_offset_y: 0.0,
             is_loading: false,
             loading_message: String::new(),
@@ -5379,7 +4762,7 @@ mod tests {
             reading_history: crate::settings::ReadingHistory::default(),
             last_session_save: None,
             session_restored: true,
-            settings_saved_toast: None,
+            settings_unsaved: false,
             notice: None,
             close_window_after_saves: false,
             recents: RecentDocs::default(),
@@ -5412,6 +4795,7 @@ mod tests {
             pending_set_scroll_offset_y: None,
             last_viewport_height: 600.0,
             last_viewport_top: 0.0,
+            h_scroll: HorizontalScroll::default(),
             last_scroll_offset_y: 1234.0,
             is_loading: false,
             loading_message: String::new(),
@@ -5503,7 +4887,7 @@ mod tests {
             reading_history: crate::settings::ReadingHistory::default(),
             last_session_save: None,
             session_restored: true,
-            settings_saved_toast: None,
+            settings_unsaved: false,
             notice: None,
             close_window_after_saves: false,
             recents: RecentDocs::default(),
@@ -5592,7 +4976,7 @@ mod tests {
             reading_history: crate::settings::ReadingHistory::default(),
             last_session_save: None,
             session_restored: false, // Session restoration in progress
-            settings_saved_toast: None,
+            settings_unsaved: false,
             notice: None,
             close_window_after_saves: false,
             recents: RecentDocs::default(),
@@ -5653,7 +5037,7 @@ mod tests {
             reading_history: crate::settings::ReadingHistory::default(),
             last_session_save: None,
             session_restored: true,
-            settings_saved_toast: None,
+            settings_unsaved: false,
             notice: None,
             close_window_after_saves: false,
             recents: RecentDocs::default(),
@@ -5688,6 +5072,7 @@ mod tests {
             pending_set_scroll_offset_y: None,
             last_viewport_height: 600.0,
             last_viewport_top: 0.0,
+            h_scroll: HorizontalScroll::default(),
             last_scroll_offset_y: 0.0,
             is_loading: false,
             loading_message: String::new(),
@@ -5825,7 +5210,7 @@ mod tests {
             reading_history: crate::settings::ReadingHistory::default(),
             last_session_save: None,
             session_restored: true,
-            settings_saved_toast: None,
+            settings_unsaved: false,
             notice: None,
             close_window_after_saves: false,
             recents: RecentDocs::default(),
@@ -5912,7 +5297,7 @@ mod tests {
             reading_history: crate::settings::ReadingHistory::default(),
             last_session_save: None,
             session_restored: true,
-            settings_saved_toast: None,
+            settings_unsaved: false,
             notice: None,
             close_window_after_saves: false,
             recents: RecentDocs::default(),
@@ -5947,6 +5332,7 @@ mod tests {
             pending_set_scroll_offset_y: None,
             last_viewport_height: 600.0,
             last_viewport_top: 0.0,
+            h_scroll: HorizontalScroll::default(),
             last_scroll_offset_y: 0.0,
             is_loading: false,
             loading_message: String::new(),
@@ -6059,7 +5445,7 @@ mod tests {
             reading_history: crate::settings::ReadingHistory::default(),
             last_session_save: None,
             session_restored: true,
-            settings_saved_toast: None,
+            settings_unsaved: false,
             notice: None,
             close_window_after_saves: false,
             recents: RecentDocs::default(),
@@ -6139,7 +5525,7 @@ mod tests {
             reading_history: crate::settings::ReadingHistory::default(),
             last_session_save: None,
             session_restored: true,
-            settings_saved_toast: None,
+            settings_unsaved: false,
             notice: None,
             close_window_after_saves: false,
             recents: RecentDocs::default(),
@@ -6240,7 +5626,7 @@ mod tests {
             reading_history: crate::settings::ReadingHistory::default(),
             last_session_save: None,
             session_restored: false,
-            settings_saved_toast: None,
+            settings_unsaved: false,
             notice: None,
             close_window_after_saves: false,
             recents: RecentDocs::default(),
@@ -6353,7 +5739,7 @@ mod tests {
             reading_history: crate::settings::ReadingHistory::default(),
             last_session_save: None,
             session_restored: false,
-            settings_saved_toast: None,
+            settings_unsaved: false,
             notice: None,
             close_window_after_saves: false,
             recents: RecentDocs::default(),
@@ -6422,7 +5808,7 @@ mod tests {
             reading_history: crate::settings::ReadingHistory::default(),
             last_session_save: None,
             session_restored: false,
-            settings_saved_toast: None,
+            settings_unsaved: false,
             notice: None,
             close_window_after_saves: false,
             recents: RecentDocs::default(),
