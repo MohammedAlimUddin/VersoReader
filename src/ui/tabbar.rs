@@ -444,7 +444,7 @@ pub fn render_tab_bar(
             .painter()
             .rect_filled(brand_rect, Theme::RADIUS, palette.bg_panel_hover);
     }
-    crate::ui::icons::paint_verso_logo(left_ui.painter(), brand_rect);
+    crate::ui::icons::paint_verso_logo(left_ui.painter(), brand_rect.shrink(3.0));
     if brand_resp.clicked() {
         action = Some(TabBarAction::OpenAbout);
     }

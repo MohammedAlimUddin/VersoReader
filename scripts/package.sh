@@ -39,7 +39,7 @@ else
 fi
 
 # 4. Copy assets
-for img in icon.png icon-128.png icon-64.png icon-48.png icon-32.png; do
+for img in icon.svg icon.png icon-128.png icon-64.png icon-48.png icon-32.png; do
     if [ -f "$REPO_DIR/assets/$img" ]; then
         cp "$REPO_DIR/assets/$img" "$STAGE_DIR/assets/$img"
     fi
@@ -89,6 +89,7 @@ cp --remove-destination "$DIR/lib/libpdfium.so" "$LIB_DIR/libpdfium.so"
 [ -f "$DIR/assets/icon-64.png" ] && cp "$DIR/assets/icon-64.png" "$ICON_BASE/64x64/apps/verso-reader.png"
 [ -f "$DIR/assets/icon-48.png" ] && cp "$DIR/assets/icon-48.png" "$ICON_BASE/48x48/apps/verso-reader.png"
 [ -f "$DIR/assets/icon-32.png" ] && cp "$DIR/assets/icon-32.png" "$ICON_BASE/32x32/apps/verso-reader.png"
+[ -f "$DIR/assets/icon.svg" ] && mkdir -p "$ICON_BASE/scalable/apps" && cp "$DIR/assets/icon.svg" "$ICON_BASE/scalable/apps/verso-reader.svg"
 
 cat <<DESKTOP > "$APPS_DIR/verso-reader.desktop"
 [Desktop Entry]
@@ -149,6 +150,7 @@ echo "Removing icons..."
 for size in 32x32 48x48 64x64 128x128 256x256; do
     rm -f "$ICON_BASE/$size/apps/verso-reader.png" "$ICON_BASE/$size/apps/pdfview.png"
 done
+rm -f "$ICON_BASE/scalable/apps/verso-reader.svg"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$APPS_DIR" 2>/dev/null || true

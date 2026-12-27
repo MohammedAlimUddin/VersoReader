@@ -1603,3 +1603,12 @@
   - [x] New Tab cards, previews, password screen and opening several files, in a headless GNOME session.
   - [ ] Pin, remove and search recent documents with the mouse and keyboard.
   - [ ] Edit and save a password-protected PDF, then open it in another viewer.
+
+---
+
+## v2.3.1 — New Logo
+- **Status:** Completed
+- **Done:**
+  1. One logo everywhere: an open book that forms a V. `assets/icon.svg` is the master; the PNG and RGBA icons are rendered from it.
+  2. `paint_verso_logo` draws the same shapes as vectors in the title bar and About box.
+  3. The installers add a scalable icon, and the uninstallers remove it.

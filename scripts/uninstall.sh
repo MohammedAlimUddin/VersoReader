@@ -26,6 +26,7 @@ echo "Removing icons..."
 for size in 32x32 48x48 64x64 128x128 256x256; do
     rm -f "$ICON_BASE/$size/apps/verso-reader.png" "$ICON_BASE/$size/apps/pdfview.png"
 done
+rm -f "$ICON_BASE/scalable/apps/verso-reader.svg"
 
 # 5. Update system databases
 if command -v update-desktop-database >/dev/null 2>&1; then

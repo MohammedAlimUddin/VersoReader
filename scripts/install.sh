@@ -45,6 +45,7 @@ fi
 [ -f "$REPO_DIR/assets/icon-64.png" ] && cp "$REPO_DIR/assets/icon-64.png" "$ICON_BASE/64x64/apps/verso-reader.png"
 [ -f "$REPO_DIR/assets/icon-48.png" ] && cp "$REPO_DIR/assets/icon-48.png" "$ICON_BASE/48x48/apps/verso-reader.png"
 [ -f "$REPO_DIR/assets/icon-32.png" ] && cp "$REPO_DIR/assets/icon-32.png" "$ICON_BASE/32x32/apps/verso-reader.png"
+[ -f "$REPO_DIR/assets/icon.svg" ] && mkdir -p "$ICON_BASE/scalable/apps" && cp "$REPO_DIR/assets/icon.svg" "$ICON_BASE/scalable/apps/verso-reader.svg"
 
 # 5. Install desktop entry
 cat <<EOF > "$APPS_DIR/verso-reader.desktop"

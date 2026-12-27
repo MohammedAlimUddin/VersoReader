@@ -751,27 +751,50 @@ pub fn paint_gear(painter: &Painter, rect: Rect, stroke_color: Color32) {
     painter.add(egui::Shape::closed_line(cog_pts, stroke));
 }
 
-/// Paints the Verso Reader brand logo mark.
+/// Paints the Verso Reader logo to fill `rect`, using the shapes of `assets/icon.svg`.
 pub fn paint_verso_logo(painter: &Painter, rect: Rect) {
-    let c = rect.center();
-    let box_r = Rect::from_center_size(c, vec2(18.0, 18.0));
-    painter.rect_filled(box_r, CornerRadius::same(4), Color32::from_rgb(0, 120, 212));
+    // The tile covers 12..244 of the 256-unit SVG canvas
+    let scale = rect.width().min(rect.height()) / 232.0;
+    let at = |x: f32, y: f32| rect.center() + vec2(x - 128.0, y - 128.0) * scale;
 
-    let v_stroke = Stroke::new(1.8_f32, Color32::WHITE);
-    painter.line_segment([pos2(c.x - 5.5, c.y - 4.0), pos2(c.x, c.y + 4.5)], v_stroke);
-    painter.line_segment([pos2(c.x, c.y + 4.5), pos2(c.x + 5.5, c.y - 4.0)], v_stroke);
-    let thin_stroke = Stroke::new(
-        1.1_f32,
-        Color32::from_rgba_premultiplied(255, 255, 255, 180),
+    painter.rect_filled(
+        Rect::from_center_size(rect.center(), vec2(232.0, 232.0) * scale),
+        CornerRadius::same((54.0 * scale).round() as u8),
+        Color32::from_rgb(27, 118, 220),
     );
-    painter.line_segment(
-        [pos2(c.x - 5.5, c.y - 4.0), pos2(c.x - 1.0, c.y - 2.5)],
-        thin_stroke,
-    );
-    painter.line_segment(
-        [pos2(c.x + 1.0, c.y - 2.5), pos2(c.x + 5.5, c.y - 4.0)],
-        thin_stroke,
-    );
+
+    // Curved top of the right page, from its outer corner to the spine
+    let top: Vec<(f32, f32)> = (0..=10)
+        .map(|i| {
+            let t = i as f32 / 10.0;
+            let u = 1.0 - t;
+            let bezier = |a: f32, b: f32, c: f32, d: f32| {
+                a * u * u * u + 3.0 * b * u * u * t + 3.0 * c * u * t * t + d * t * t * t
+            };
+            (
+                bezier(212.0, 178.0, 142.0, 128.0),
+                bezier(62.0, 62.0, 84.0, 118.0),
+            )
+        })
+        .collect();
+
+    // The right page reaches slightly under the left one so no gap shows at the spine
+    let mut right = vec![at(122.0, 122.0), at(122.0, 203.0), at(128.0, 210.0)];
+    right.push(at(212.0, 117.0));
+    right.extend(top.iter().map(|&(x, y)| at(x, y)));
+    painter.add(egui::Shape::convex_polygon(
+        right,
+        Color32::from_rgb(160, 206, 251),
+        Stroke::NONE,
+    ));
+
+    let mut left = vec![at(128.0, 210.0), at(44.0, 117.0)];
+    left.extend(top.iter().map(|&(x, y)| at(256.0 - x, y)));
+    painter.add(egui::Shape::convex_polygon(
+        left,
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
 }
 
 /// Variants for Adobe Spectrum button styling.
