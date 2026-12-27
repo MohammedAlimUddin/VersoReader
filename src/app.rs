@@ -825,6 +825,11 @@ impl PdfViewApp {
                 }
                 self.save_session_and_history();
             }
+            RecentAction::SetGrid(grid) => {
+                self.settings.recent_grid = grid;
+                self.draft_settings.recent_grid = grid;
+                let _ = self.settings.save();
+            }
             RecentAction::Remove(key) => {
                 self.reading_history.entries.remove(&key);
                 self.save_session_and_history();
@@ -3696,7 +3701,7 @@ impl eframe::App for PdfViewApp {
                         let tx_cmd = &self.tx_cmd;
                         let action =
                             self.recents
-                                .ui(ui, &self.reading_history, &palette, |key| {
+                                .ui(ui, &self.reading_history, &palette, self.settings.recent_grid, |key| {
                                     let _ = tx_cmd.send(Command::Thumbnail {
                                         key: key.to_string(),
                                         path: PathBuf::from(key),

@@ -1612,3 +1612,13 @@
   1. One logo everywhere: an open book that forms a V. `assets/icon.svg` is the master; the PNG and RGBA icons are rendered from it.
   2. `paint_verso_logo` draws the same shapes as vectors in the title bar and About box.
   3. The installers add a scalable icon, and the uninstallers remove it.
+
+---
+
+## v2.3.2 — New Tab Redesign
+- **Status:** Completed
+- **Done:**
+  1. Recent shows only the last 10 documents. Search still covers the whole history (up to 100 entries).
+  2. Acrobat-style layout: sidebar with Open file, Recent and Starred; list with Opened, Page and Size columns; list or grid view, remembered in settings.
+  3. Pinned documents are now called Starred and have their own view, so they no longer move to the top of Recent.
+- **Tests:** 144 passing.

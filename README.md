@@ -9,7 +9,7 @@
 ## Highlights
 
 - **Blazing Fast & Low Memory**: Cold start to first painted page in **<280 ms**; opens 500+ page books with **~100 MB RSS** (half the 200 MB budget).
-- **Recent Documents on New Tab**: Cards with first-page previews that reopen each PDF where you left off. Search, pin, or remove them.
+- **Recent Documents on New Tab**: Your last 10 PDFs with first-page previews, as a list or grid. Each reopens where you left off. Star the ones you want to keep, and search to find older ones.
 - **Password-Protected PDFs**: Asks for the password when needed. Saved copies stay protected.
 - **Edge-Style Tabbed Interface**: Client-Side Decorations (CSD) title bar, draggable header, collapsible path bar (`Ctrl+L`), and instant tabs (`Ctrl+T` / `Ctrl+W`).
 - **Native Touchpad Pinch-to-Zoom**: Fluid, continuous trackpad pinch zoom via Wayland pointer gestures (`zwp_pointer_gestures_v1`) without requiring the Ctrl key.
@@ -114,7 +114,7 @@ bash scripts/pipeline.sh
 The pipeline automatically runs:
 1. `cargo fmt --check` (Style verification)
 2. `cargo clippy --all-targets -- -D warnings` (Strict linting)
-3. `cargo test` (142 automated unit, load, and stress tests)
+3. `cargo test` (144 automated unit, load, and stress tests)
 4. `cargo build --release` (LTO-optimized release compilation)
 5. `scripts/package.sh` (Packages `dist/verso-reader-linux-x86_64.tar.gz` and SHA256 checksum)
 

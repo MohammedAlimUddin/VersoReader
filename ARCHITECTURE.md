@@ -121,7 +121,7 @@ src/
   ui/
     mod.rs         UI components export
     tabbar.rs      Document tabs and Settings tab navigation
-    recents.rs     New Tab page: recent documents, previews, search, pins
+    recents.rs     New Tab page: last 10 documents, starred, search, list or grid
     pathbar.rs     Collapsible path input and open bar
     toolbar.rs     Page controls, zoom, rotation, tools, settings
     sidebar_toc.rs Table of contents outline tree

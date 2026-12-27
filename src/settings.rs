@@ -117,6 +117,9 @@ pub struct Settings {
     pub inactivity_timeout_mins: u32,
     #[serde(default = "default_check_for_updates")]
     pub check_for_updates: bool,
+    /// New Tab shows cards instead of a list
+    #[serde(default)]
+    pub recent_grid: bool,
 }
 
 impl Default for Settings {
@@ -138,6 +141,7 @@ impl Default for Settings {
             remember_reading_position: default_remember_reading_position(),
             inactivity_timeout_mins: default_inactivity_timeout_mins(),
             check_for_updates: default_check_for_updates(),
+            recent_grid: false,
         }
     }
 }
@@ -340,6 +344,7 @@ mod tests {
             remember_reading_position: true,
             inactivity_timeout_mins: 15,
             check_for_updates: false,
+            recent_grid: true,
         };
         let serialized = toml::to_string_pretty(&s).expect("serialize settings");
         let deserialized: Settings = toml::from_str(&serialized).expect("deserialize settings");
