@@ -166,7 +166,9 @@ PROGRESS.md        Milestone checklist and verification status
 * **Direct PDF Embedding (`Ctrl+S`)**: Native ISO 32000 `/Highlight`, `/Ink`, and `/FreeText` annotations are embedded directly into the document using an atomic temporary-file-and-rename pipeline, enabling seamless viewing across Microsoft Edge, Chrome, and Adobe Acrobat.
 * **Document Persistence & Lifecycle**:
   - When opening a document, annotations are extracted directly from the PDF file (`extract_annotations_from_doc`).
-  - Unsaved annotations are discarded on tab close or exit without overwriting the user's PDF, ensuring pristine clean reopen states.
+  - The worker reads each document's pages in the background and sends `AnnotationsReady` when done. It never rewrites a page before reading it, and a save requested earlier waits for that event.
+  - Closing with unsaved annotations asks first. "Save" closes only after `Event::Saved` succeeds; failures keep the tab open and show the error.
+  - The JSON sidecar only carries unsaved work (a detached tab or a failed save). It is restored as unsaved changes if newer than the PDF, and deleted once saved or discarded.
   - Pressing `Ctrl+S` or clicking Save embeds all annotations into the PDF file.
 * **Undo / Redo**: Bounded per-tab undo/redo stack (`UndoStack`, max 50 actions) for highlights and text boxes (`Add`, `Delete`, `Modify`), bound to `Ctrl+Z` and `Ctrl+Y` / `Ctrl+Shift+Z`.
 * **Hit-Testing & Interaction Tools**:
@@ -192,7 +194,7 @@ PROGRESS.md        Milestone checklist and verification status
 ## 11. Dormant Tab Memory Optimization
 * **Inactivity Tracking**:
   - Each `PdfTab` tracks `last_accessed: Instant` and `is_dormant: bool`.
-  - The UI check loop (`check_dormant_tabs`) monitors background tabs. Any tab inactive for $> 5\text{ minutes}$ ($300\text{ seconds}$) is transitioned to dormant state.
+  - The UI check loop (`check_dormant_tabs`) monitors background tabs. Any tab inactive for $> 5\text{ minutes}$ ($300\text{ seconds}$) is transitioned to dormant state, unless it has unsaved changes or a save in progress.
 * **Three-Tier Resource Deallocation**:
   1. **OpenGL Texture Cache**: Purges all GPU texture handles (`cache.clear_doc(doc_id)`).
   2. **Page Text Cache**: Drops extracted character bounding boxes (`text_cache.clear_doc(doc_id)`).

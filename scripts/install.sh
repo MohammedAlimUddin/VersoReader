@@ -26,15 +26,17 @@ done
 
 # 3. Copy binary and library
 echo "Installing binary to $BIN_DIR/verso-reader..."
-cp "$REPO_DIR/target/release/verso-reader" "$BIN_DIR/verso-reader"
+# --remove-destination replaces files instead of writing into them, so updating works while
+# the app is open and when verso-reader is an old symlink to pdfview.
+cp --remove-destination "$REPO_DIR/target/release/verso-reader" "$BIN_DIR/verso-reader"
 chmod +x "$BIN_DIR/verso-reader"
 ln -sf "$BIN_DIR/verso-reader" "$BIN_DIR/pdfview"
 
 if [ -f "$REPO_DIR/lib/libpdfium.so" ]; then
     echo "Installing Pdfium engine to $LIB_DIR/libpdfium.so..."
-    cp "$REPO_DIR/lib/libpdfium.so" "$LIB_DIR/libpdfium.so"
+    cp --remove-destination "$REPO_DIR/lib/libpdfium.so" "$LIB_DIR/libpdfium.so"
 elif [ -f "$REPO_DIR/target/release/lib/libpdfium.so" ]; then
-    cp "$REPO_DIR/target/release/lib/libpdfium.so" "$LIB_DIR/libpdfium.so"
+    cp --remove-destination "$REPO_DIR/target/release/lib/libpdfium.so" "$LIB_DIR/libpdfium.so"
 fi
 
 # 4. Copy multi-scale icons

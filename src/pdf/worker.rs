@@ -1,5 +1,6 @@
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::thread;
 
@@ -100,6 +101,15 @@ pub fn start_worker(ctx: egui::Context) -> (Sender<Command>, Receiver<Event>) {
     (tx_cmd, rx_evt)
 }
 
+/// Background read of a document's existing annotations. Its presence in the queue means
+/// some pages have not been read yet, so nothing on them may be stripped or rewritten.
+struct AnnotationScan {
+    doc_id: DocId,
+    scanned: HashSet<usize>,
+    current_page: usize,
+    total_pages: usize,
+}
+
 fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Event>) {
     let pdfium_opt = match bind_pdfium() {
         Ok(instance) => {
@@ -122,26 +132,20 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
         total_pages: usize,
     }
 
-    struct ActiveAnnotationScan {
-        doc_id: DocId,
-        current_page: usize,
-        total_pages: usize,
-    }
-
     let mut documents: HashMap<DocId, PdfDocument<'static>> = HashMap::new();
     let mut latest_generations: HashMap<DocId, u64> = HashMap::new();
     let mut doc_annotated_pages: HashMap<DocId, HashSet<usize>> = HashMap::new();
     let mut doc_freehand_highlights: HashMap<DocId, Vec<Highlight>> = HashMap::new();
     let mut active_search: Option<ActiveSearch> = None;
-    let mut active_annotation_scan: Option<ActiveAnnotationScan> = None;
-    let mut cmd_queue: std::collections::VecDeque<Command> = std::collections::VecDeque::new();
+    let mut annotation_scans: VecDeque<AnnotationScan> = VecDeque::new();
+    let mut cmd_queue: VecDeque<Command> = VecDeque::new();
 
     // Command loop: processes incoming UI requests sequentially on the worker thread.
     // Drains pending commands so intermediate stale zoom generations are dropped instantly.
     loop {
         // If local queue is empty, wait for next command from channel
         if cmd_queue.is_empty() {
-            let next = if active_search.is_some() || active_annotation_scan.is_some() {
+            let next = if active_search.is_some() || !annotation_scans.is_empty() {
                 match rx_cmd.try_recv() {
                     Ok(cmd) => Some(cmd),
                     Err(crossbeam_channel::TryRecvError::Empty) => None,
@@ -243,7 +247,10 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
                                     }
                                 }
 
-                                doc_annotated_pages.insert(doc_id, HashSet::new());
+                                // Remember which pages already hold highlights, so erasing the last
+                                // one on a page still rewrites that page.
+                                doc_annotated_pages
+                                    .insert(doc_id, annotations.iter().map(|h| h.page).collect());
                                 doc_freehand_highlights.insert(
                                     doc_id,
                                     annotations
@@ -262,15 +269,13 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
                                 });
                                 ctx.request_repaint();
 
-                                if page_count > 1 {
-                                    active_annotation_scan = Some(ActiveAnnotationScan {
-                                        doc_id,
-                                        current_page: 1,
-                                        total_pages: page_count,
-                                    });
-                                } else {
-                                    active_annotation_scan = None;
-                                }
+                                annotation_scans.retain(|s| s.doc_id != doc_id);
+                                annotation_scans.push_front(AnnotationScan {
+                                    doc_id,
+                                    scanned: HashSet::from([0]),
+                                    current_page: 1,
+                                    total_pages: page_count,
+                                });
                             }
                             Err(err) => {
                                 let _ = tx_evt.send(Event::OpenError {
@@ -308,6 +313,25 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
                         if render_cmd.page < page_count {
                             match doc.pages().get(render_cmd.page as i32) {
                                 Ok(mut page) => {
+                                    // The stripping below is permanent for this handle, so a page
+                                    // the scan has not reached must be read first.
+                                    if let Some(pos) = annotation_scans
+                                        .iter()
+                                        .position(|s| s.doc_id == render_cmd.doc_id)
+                                    {
+                                        // The document on screen gets scanned before the others.
+                                        annotation_scans.swap(0, pos);
+                                    }
+                                    read_page_if_unscanned(
+                                        &mut page,
+                                        render_cmd.page,
+                                        render_cmd.doc_id,
+                                        &mut annotation_scans,
+                                        &tx_evt,
+                                        &mut doc_annotated_pages,
+                                        &mut doc_freehand_highlights,
+                                    );
+
                                     // Strip external FreeText, Text notes, or Popup annotations so PDFium
                                     // never rasterizes solid background blocks or opaque rectangles into the page bitmap.
                                     let annots = page.annotations_mut();
@@ -427,11 +451,7 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
                             active_search = None;
                         }
                     }
-                    if let Some(ref s) = active_annotation_scan {
-                        if s.doc_id == doc_id {
-                            active_annotation_scan = None;
-                        }
-                    }
+                    annotation_scans.retain(|s| s.doc_id != doc_id);
                     doc_annotated_pages.remove(&doc_id);
                     doc_freehand_highlights.remove(&doc_id);
                     documents.remove(&doc_id);
@@ -443,11 +463,7 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
                             active_search = None;
                         }
                     }
-                    if let Some(ref s) = active_annotation_scan {
-                        if s.doc_id == doc_id {
-                            active_annotation_scan = None;
-                        }
-                    }
+                    annotation_scans.retain(|s| s.doc_id != doc_id);
                     // Free Pdfium document handle and associated caches from worker memory
                     doc_annotated_pages.remove(&doc_id);
                     doc_freehand_highlights.remove(&doc_id);
@@ -603,6 +619,23 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
                     highlights,
                     text_boxes: _,
                 } => {
+                    // Rewriting a page drops what is on it, so read unscanned pages first.
+                    if let Some(doc) = documents.get(&doc_id) {
+                        for page_idx in highlights.iter().map(|h| h.page).collect::<HashSet<_>>() {
+                            if let Ok(mut page) = doc.pages().get(page_idx as i32) {
+                                read_page_if_unscanned(
+                                    &mut page,
+                                    page_idx,
+                                    doc_id,
+                                    &mut annotation_scans,
+                                    &tx_evt,
+                                    &mut doc_annotated_pages,
+                                    &mut doc_freehand_highlights,
+                                );
+                            }
+                        }
+                    }
+
                     let fh: Vec<Highlight> = highlights
                         .iter()
                         .filter(|h| !h.points.is_empty())
@@ -664,37 +697,14 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
                                 doc_annotated_pages.insert(doc_id, new_pages);
                                 match save_res {
                                     Ok(bytes) => {
-                                        let tmp_path = path.with_extension("pdf.tmp_pdfview");
-                                        match std::fs::write(&tmp_path, &bytes) {
-                                            Ok(_) => match std::fs::rename(&tmp_path, &path) {
-                                                Ok(_) => {
-                                                    let _ = tx_evt.send(Event::Saved {
-                                                        doc_id,
-                                                        success: true,
-                                                        error: None,
-                                                    });
-                                                }
-                                                Err(err) => {
-                                                    let _ = std::fs::remove_file(&tmp_path);
-                                                    let _ = tx_evt.send(Event::Saved {
-                                                        doc_id,
-                                                        success: false,
-                                                        error: Some(format!(
-                                                            "Failed to overwrite PDF: {err}"
-                                                        )),
-                                                    });
-                                                }
-                                            },
-                                            Err(err) => {
-                                                let _ = tx_evt.send(Event::Saved {
-                                                    doc_id,
-                                                    success: false,
-                                                    error: Some(format!(
-                                                        "Failed to write temporary file: {err}"
-                                                    )),
-                                                });
-                                            }
-                                        }
+                                        let error = write_pdf_atomically(&path, &bytes)
+                                            .err()
+                                            .map(|err| format!("Failed to write PDF: {err}"));
+                                        let _ = tx_evt.send(Event::Saved {
+                                            doc_id,
+                                            success: error.is_none(),
+                                            error,
+                                        });
                                     }
                                     Err(err) => {
                                         let _ = tx_evt.send(Event::Saved {
@@ -757,14 +767,17 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
             } else {
                 search.current_page += 1;
             }
-        } else if let Some(ref mut scan) = active_annotation_scan {
-            let start = scan.current_page;
+        } else if let Some(scan) = annotation_scans.front_mut() {
+            let doc_id = scan.doc_id;
             let end = (scan.current_page + 10).min(scan.total_pages);
             let mut found_hl = Vec::new();
             let mut found_tb = Vec::new();
 
-            if let Some(doc) = documents.get(&scan.doc_id) {
-                for p_idx in start..end {
+            if let Some(doc) = documents.get(&doc_id) {
+                for p_idx in scan.current_page..end {
+                    if !scan.scanned.insert(p_idx) {
+                        continue;
+                    }
                     if let Ok(mut page) = doc.pages().get(p_idx as i32) {
                         extract_annotations_from_page(
                             &mut page,
@@ -776,33 +789,105 @@ fn worker_main(ctx: egui::Context, rx_cmd: Receiver<Command>, tx_evt: Sender<Eve
                 }
             }
 
-            if !found_hl.is_empty() || !found_tb.is_empty() {
-                let fh_found: Vec<Highlight> = found_hl
-                    .iter()
-                    .filter(|h| !h.points.is_empty())
-                    .cloned()
-                    .collect();
-                if !fh_found.is_empty() {
-                    doc_freehand_highlights
-                        .entry(scan.doc_id)
-                        .or_default()
-                        .extend(fh_found);
-                }
+            scan.current_page = end;
+            let finished = end >= scan.total_pages;
 
-                let _ = tx_evt.send(Event::AnnotationsExtracted {
-                    doc_id: scan.doc_id,
-                    annotations: found_hl,
-                    text_boxes: found_tb,
-                });
+            if !found_hl.is_empty() || !found_tb.is_empty() {
+                publish_found_annotations(
+                    &tx_evt,
+                    doc_id,
+                    found_hl,
+                    found_tb,
+                    &mut doc_annotated_pages,
+                    &mut doc_freehand_highlights,
+                );
                 ctx.request_repaint();
             }
 
-            scan.current_page = end;
-            if scan.current_page >= scan.total_pages {
-                active_annotation_scan = None;
+            if finished {
+                annotation_scans.pop_front();
+                let _ = tx_evt.send(Event::AnnotationsReady { doc_id });
+                ctx.request_repaint();
             }
         }
     }
+}
+
+/// Reads a page's existing annotations now if the document's background scan has not done so yet.
+fn read_page_if_unscanned(
+    page: &mut PdfPage,
+    page_idx: usize,
+    doc_id: DocId,
+    annotation_scans: &mut VecDeque<AnnotationScan>,
+    tx_evt: &Sender<Event>,
+    doc_annotated_pages: &mut HashMap<DocId, HashSet<usize>>,
+    doc_freehand_highlights: &mut HashMap<DocId, Vec<Highlight>>,
+) {
+    let Some(scan) = annotation_scans.iter_mut().find(|s| s.doc_id == doc_id) else {
+        return;
+    };
+    if !scan.scanned.insert(page_idx) {
+        return;
+    }
+    let mut found_hl = Vec::new();
+    let mut found_tb = Vec::new();
+    extract_annotations_from_page(page, page_idx, &mut found_hl, &mut found_tb);
+    publish_found_annotations(
+        tx_evt,
+        doc_id,
+        found_hl,
+        found_tb,
+        doc_annotated_pages,
+        doc_freehand_highlights,
+    );
+}
+
+/// Records annotations read from a document and forwards them to the UI.
+fn publish_found_annotations(
+    tx_evt: &Sender<Event>,
+    doc_id: DocId,
+    annotations: Vec<Highlight>,
+    text_boxes: Vec<TextBox>,
+    doc_annotated_pages: &mut HashMap<DocId, HashSet<usize>>,
+    doc_freehand_highlights: &mut HashMap<DocId, Vec<Highlight>>,
+) {
+    if annotations.is_empty() && text_boxes.is_empty() {
+        return;
+    }
+    doc_annotated_pages
+        .entry(doc_id)
+        .or_default()
+        .extend(annotations.iter().map(|h| h.page));
+    doc_freehand_highlights
+        .entry(doc_id)
+        .or_default()
+        .extend(annotations.iter().filter(|h| !h.points.is_empty()).cloned());
+    let _ = tx_evt.send(Event::AnnotationsExtracted {
+        doc_id,
+        annotations,
+        text_boxes,
+    });
+}
+
+/// Replaces `path` with `bytes` so that a failure or crash at any point leaves the original intact.
+fn write_pdf_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // Write through symlinks instead of replacing the link itself.
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let tmp_path = target.with_extension("pdf.tmp_pdfview");
+    let result = (|| {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if let Ok(meta) = std::fs::metadata(&target) {
+            // Best effort: some filesystems do not support permissions.
+            let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
+        }
+        std::fs::rename(&tmp_path, &target)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result
 }
 
 pub fn get_page_crop_and_rotation(page: &PdfPage) -> (PdfRect, PdfPageRenderRotation) {
@@ -2087,12 +2172,12 @@ pub fn extract_page_text(doc: &PdfDocument, page_idx: usize) -> Option<PageTextD
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // Mutex to ensure tests calling Pdfium or spawning the worker execute sequentially,
     // adhering strictly to Rule 3 (single-threaded Pdfium engine).
-    static TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn test_candidate_paths_not_empty() {
@@ -2850,7 +2935,7 @@ mod tests {
             let evt = rx_evt
                 .recv_timeout(std::time::Duration::from_secs(3))
                 .unwrap();
-            if let Event::AnnotationsExtracted { .. } = evt {
+            if let Event::AnnotationsExtracted { .. } | Event::AnnotationsReady { .. } = evt {
                 continue;
             }
             break evt;
@@ -2868,7 +2953,7 @@ mod tests {
             let evt = rx_evt
                 .recv_timeout(std::time::Duration::from_secs(3))
                 .unwrap();
-            if let Event::AnnotationsExtracted { .. } = evt {
+            if let Event::AnnotationsExtracted { .. } | Event::AnnotationsReady { .. } = evt {
                 continue;
             }
             break evt;
@@ -3333,7 +3418,7 @@ mod tests {
                 let e = rx_evt
                     .recv_timeout(std::time::Duration::from_secs(10))
                     .expect("Worker must respond with Open event");
-                if let Event::AnnotationsExtracted { .. } = e {
+                if let Event::AnnotationsExtracted { .. } | Event::AnnotationsReady { .. } = e {
                     continue;
                 }
                 break e;
@@ -3545,7 +3630,7 @@ mod tests {
                     res_opt = Some(res);
                     break;
                 }
-                Event::AnnotationsExtracted { .. } => {}
+                Event::AnnotationsExtracted { .. } | Event::AnnotationsReady { .. } => {}
                 other => panic!("Expected Rendered event, got {:?}", other),
             }
         }
@@ -3778,5 +3863,261 @@ mod tests {
             .expect("load 21-22-A.pdf");
         let (highlights, text_boxes) = extract_annotations_from_doc(&doc);
         assert!(!highlights.is_empty() || !text_boxes.is_empty() || doc.pages().len() == 10);
+    }
+
+    // --- Annotation safety: nothing already in a PDF may vanish because of scan timing ---
+
+    const SAFETY_PAGES: usize = 40;
+    pub(crate) const LATE_PAGE: usize = 35;
+
+    /// Temporary PDF that is removed when the test ends, including on panic.
+    pub(crate) struct TempPdf(pub(crate) PathBuf);
+
+    impl Drop for TempPdf {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    pub(crate) fn sample_highlight(page: usize) -> Highlight {
+        Highlight {
+            id: 1,
+            page,
+            rects: vec![CanonicalRect::new(72.0, 100.0, 200.0, 120.0)],
+            points: Vec::new(),
+            color: AnnotationColor::new(255, 235, 59),
+            alpha: 0.35,
+            thickness: 1.0,
+        }
+    }
+
+    pub(crate) fn sample_text_box(page: usize, text: &str) -> TextBox {
+        TextBox {
+            id: 2,
+            page,
+            pos: [100.0, 300.0],
+            text: text.to_string(),
+            font_size: 16.0,
+            color: AnnotationColor::new(0, 0, 0),
+            width: 180.0,
+        }
+    }
+
+    pub(crate) fn annotated_pdf(
+        name: &str,
+        highlights: &[Highlight],
+        text_boxes: &[TextBox],
+    ) -> TempPdf {
+        let pdfium = bind_pdfium().expect("Pdfium must be available");
+        let mut doc = pdfium.create_new_pdf().expect("create pdf");
+        for _ in 0..SAFETY_PAGES {
+            doc.pages_mut()
+                .create_page_at_end(PdfPagePaperSize::a4())
+                .expect("create page");
+        }
+        apply_annotations_to_doc(&doc, highlights, text_boxes).expect("apply annotations");
+        let path =
+            std::env::temp_dir().join(format!("verso_safety_{}_{name}.pdf", std::process::id()));
+        std::fs::write(&path, doc.save_to_bytes().expect("serialize")).expect("write temp pdf");
+        TempPdf(path)
+    }
+
+    pub(crate) fn read_annotations(path: &std::path::Path) -> (Vec<Highlight>, Vec<TextBox>) {
+        let doc = bind_pdfium()
+            .expect("Pdfium must be available")
+            .load_pdf_from_file(path, None)
+            .expect("reopen pdf");
+        extract_annotations_from_doc(&doc)
+    }
+
+    /// Collects what the UI would know about each document until the worker goes quiet.
+    fn collect_annotations(rx: &Receiver<Event>) -> HashMap<DocId, (Vec<Highlight>, Vec<TextBox>)> {
+        let mut known: HashMap<DocId, (Vec<Highlight>, Vec<TextBox>)> = HashMap::new();
+        while let Ok(evt) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            if let Event::Opened {
+                doc_id,
+                annotations,
+                text_boxes,
+                ..
+            }
+            | Event::AnnotationsExtracted {
+                doc_id,
+                annotations,
+                text_boxes,
+            } = evt
+            {
+                let entry = known.entry(doc_id).or_default();
+                entry.0.extend(annotations);
+                entry.1.extend(text_boxes);
+            }
+        }
+        known
+    }
+
+    fn save_and_wait(
+        tx: &Sender<Command>,
+        rx: &Receiver<Event>,
+        doc_id: DocId,
+        path: &std::path::Path,
+        highlights: Vec<Highlight>,
+        text_boxes: Vec<TextBox>,
+    ) -> (bool, Option<String>) {
+        tx.send(Command::SaveDoc {
+            doc_id,
+            path: path.to_path_buf(),
+            highlights,
+            text_boxes,
+        })
+        .unwrap();
+        loop {
+            if let Event::Saved { success, error, .. } = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("Saved event")
+            {
+                return (success, error);
+            }
+        }
+    }
+
+    #[test]
+    fn test_every_open_document_is_scanned() {
+        let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let hl = [sample_highlight(LATE_PAGE)];
+        let a = annotated_pdf("multi_a", &hl, &[sample_text_box(LATE_PAGE, "note A")]);
+        let b = annotated_pdf("multi_b", &hl, &[sample_text_box(LATE_PAGE, "note B")]);
+
+        let (tx, rx) = start_worker(egui::Context::default());
+        for (doc_id, pdf) in [(1, &a), (2, &b)] {
+            tx.send(Command::Open {
+                doc_id,
+                path: pdf.0.clone(),
+            })
+            .unwrap();
+        }
+        let known = collect_annotations(&rx);
+        tx.send(Command::Shutdown).unwrap();
+
+        for doc_id in [1, 2] {
+            assert_eq!(known[&doc_id].0.len(), 1, "highlight of doc {doc_id}");
+            assert_eq!(known[&doc_id].1.len(), 1, "text box of doc {doc_id}");
+        }
+    }
+
+    #[test]
+    fn test_render_before_scan_keeps_text_boxes_on_save() {
+        let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let pdf = annotated_pdf("early", &[], &[sample_text_box(LATE_PAGE, "keep me")]);
+
+        let (tx, rx) = start_worker(egui::Context::default());
+        tx.send(Command::Open {
+            doc_id: 1,
+            path: pdf.0.clone(),
+        })
+        .unwrap();
+        // Queued right behind Open, so it runs before the background scan gets a turn.
+        tx.send(Command::Render(crate::pdf::types::RenderCommand {
+            doc_id: 1,
+            page: LATE_PAGE,
+            width_px: 200,
+            rotation: 0,
+            generation: 1,
+            priority: 1,
+        }))
+        .unwrap();
+
+        let (highlights, text_boxes) = collect_annotations(&rx).remove(&1).expect("doc 1");
+        assert_eq!(
+            text_boxes.len(),
+            1,
+            "text box must reach the UI exactly once"
+        );
+        let (ok, err) = save_and_wait(&tx, &rx, 1, &pdf.0, highlights, text_boxes);
+        tx.send(Command::Shutdown).unwrap();
+        assert!(ok, "{err:?}");
+        assert_eq!(read_annotations(&pdf.0).1.len(), 1);
+    }
+
+    #[test]
+    fn test_erasing_only_highlight_on_page_persists() {
+        let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let hl = [sample_highlight(0), sample_highlight(LATE_PAGE)];
+        let pdf = annotated_pdf("erase", &hl, &[]);
+
+        let (tx, rx) = start_worker(egui::Context::default());
+        tx.send(Command::Open {
+            doc_id: 1,
+            path: pdf.0.clone(),
+        })
+        .unwrap();
+        assert_eq!(collect_annotations(&rx)[&1].0.len(), 2);
+
+        // The user erases both highlights, so the UI's list is now empty.
+        tx.send(Command::SyncAnnotations {
+            doc_id: 1,
+            highlights: Vec::new(),
+            text_boxes: Vec::new(),
+        })
+        .unwrap();
+        let (ok, err) = save_and_wait(&tx, &rx, 1, &pdf.0, Vec::new(), Vec::new());
+        tx.send(Command::Shutdown).unwrap();
+        assert!(ok, "{err:?}");
+        assert_eq!(read_annotations(&pdf.0).0.len(), 0);
+    }
+
+    #[test]
+    fn test_failed_save_reports_error_and_keeps_original() {
+        let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let pdf = annotated_pdf("failsave", &[], &[]);
+        let missing_dir = std::env::temp_dir().join("verso_no_such_dir").join("x.pdf");
+
+        let (tx, rx) = start_worker(egui::Context::default());
+        tx.send(Command::Open {
+            doc_id: 1,
+            path: pdf.0.clone(),
+        })
+        .unwrap();
+        let (ok, err) = save_and_wait(&tx, &rx, 1, &missing_dir, Vec::new(), Vec::new());
+        tx.send(Command::Shutdown).unwrap();
+        assert!(!ok);
+        assert!(err.is_some());
+        assert!(pdf.0.exists());
+        assert!(!missing_dir.exists());
+    }
+
+    #[test]
+    fn test_editing_unscanned_page_reports_its_annotations() {
+        let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let existing = [sample_highlight(LATE_PAGE)];
+        let pdf = annotated_pdf(
+            "edit_early",
+            &existing,
+            &[sample_text_box(LATE_PAGE, "keep me")],
+        );
+
+        let (tx, rx) = start_worker(egui::Context::default());
+        tx.send(Command::Open {
+            doc_id: 1,
+            path: pdf.0.clone(),
+        })
+        .unwrap();
+        // A highlight dragged onto a page the scan has not reached yet.
+        let mut added = sample_highlight(LATE_PAGE);
+        added.rects = vec![CanonicalRect::new(72.0, 500.0, 200.0, 520.0)];
+        tx.send(Command::SyncAnnotations {
+            doc_id: 1,
+            highlights: vec![added],
+            text_boxes: Vec::new(),
+        })
+        .unwrap();
+
+        let (highlights, text_boxes) = collect_annotations(&rx).remove(&1).expect("doc 1");
+        tx.send(Command::Shutdown).unwrap();
+        assert_eq!(
+            highlights.len(),
+            1,
+            "only the highlight already in the file"
+        );
+        assert!((highlights[0].rects[0].min_y - 100.0).abs() < 1.0);
+        assert_eq!(text_boxes.len(), 1);
     }
 }

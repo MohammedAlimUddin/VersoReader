@@ -239,6 +239,7 @@ pub fn render_viewer(
     drag_start: &mut Option<TextLocation>,
     context_menu: &mut Option<ContextMenuState>,
     active_tool: ActiveTool,
+    can_edit: bool,
     highlighter_color: AnnotationColor,
     highlighter_thickness: f32,
     pen_color: AnnotationColor,
@@ -254,6 +255,16 @@ pub fn render_viewer(
     text_font_size: f32,
     text_color: AnnotationColor,
 ) -> ViewerOutput {
+    // Without a complete annotation list the page is read-only: no tools, no text box changes.
+    let active_tool = if can_edit {
+        active_tool
+    } else {
+        *freehand_stroke = None;
+        *selected_text_box_id = None;
+        *dragging_text_box = None;
+        *resizing_text_box = None;
+        ActiveTool::None
+    };
     let mut action: Option<ViewerAction> = None;
     let mut render_requests = Vec::new();
     let mut text_requests = Vec::new();
@@ -737,7 +748,7 @@ pub fn render_viewer(
 
                     // 2. Double-click on existing text box opens it for editing, or selects word
                     let mut double_clicked_tb = None;
-                    if is_double_click {
+                    if is_double_click && can_edit {
                         for info in &visible_info {
                             if info.screen_rect.contains(pos) {
                                 let can_pt = info.transform.screen_to_canonical(pos);
@@ -880,7 +891,7 @@ pub fn render_viewer(
                             // Check if click hit an existing text box
                             let mut hit_tb = None;
                             for info in &visible_info {
-                                if info.screen_rect.contains(pos) {
+                                if can_edit && info.screen_rect.contains(pos) {
                                     let can_pt = info.transform.screen_to_canonical(pos);
                                     if let Some(tb) = annotations.text_boxes.iter().find(|tb| {
                                         tb.page == info.page && tb.contains_canonical_point(can_pt)

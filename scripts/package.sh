@@ -6,6 +6,13 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 echo "=== Packaging VersoReader for Distribution ==="
 
+# The app shows the Cargo.toml version, so a release tag must match it
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO_DIR/Cargo.toml" | head -1)"
+if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME:-}" != "v$VERSION" ]; then
+    echo "Error: tag ${GITHUB_REF_NAME:-} does not match Cargo.toml version $VERSION" >&2
+    exit 1
+fi
+
 # 1. Build release binary
 echo "Building optimized release binary..."
 cargo build --release --manifest-path "$REPO_DIR/Cargo.toml"
@@ -68,12 +75,14 @@ for size in 32x32 48x48 64x64 128x128 256x256; do
 done
 
 echo "Installing Verso Reader to $BIN_DIR/verso-reader..."
-cp "$DIR/verso-reader" "$BIN_DIR/verso-reader"
+# --remove-destination replaces files instead of writing into them, so updating works while
+# the app is open and when verso-reader is an old symlink to pdfview.
+cp --remove-destination "$DIR/verso-reader" "$BIN_DIR/verso-reader"
 chmod +x "$BIN_DIR/verso-reader"
 ln -sf "$BIN_DIR/verso-reader" "$BIN_DIR/pdfview"
 
 echo "Installing Pdfium engine to $LIB_DIR/libpdfium.so..."
-cp "$DIR/lib/libpdfium.so" "$LIB_DIR/libpdfium.so"
+cp --remove-destination "$DIR/lib/libpdfium.so" "$LIB_DIR/libpdfium.so"
 
 [ -f "$DIR/assets/icon.png" ] && cp "$DIR/assets/icon.png" "$ICON_BASE/256x256/apps/verso-reader.png" && cp "$DIR/assets/icon.png" "$ICON_BASE/256x256/apps/pdfview.png"
 [ -f "$DIR/assets/icon-128.png" ] && cp "$DIR/assets/icon-128.png" "$ICON_BASE/128x128/apps/verso-reader.png"

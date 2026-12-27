@@ -168,12 +168,23 @@ pub struct ReadingHistory {
     pub entries: HashMap<String, DocumentPosition>,
 }
 
+/// Base directory for config files. Tests get a throwaway one: they exercise real saving
+/// and must never overwrite the user's session, history or settings.
+fn config_base() -> Option<PathBuf> {
+    if cfg!(test) {
+        return Some(
+            std::env::temp_dir().join(format!("verso-test-config-{}", std::process::id())),
+        );
+    }
+    BaseDirs::new().map(|base| base.config_dir().to_path_buf())
+}
+
 impl Settings {
     /// Returns the canonical path `~/.config/verso-reader/settings.toml` (falling back to legacy path if present).
     pub fn config_path() -> Option<PathBuf> {
-        BaseDirs::new().map(|base| {
-            let primary = base.config_dir().join("verso-reader").join("settings.toml");
-            let legacy = base.config_dir().join("pdfview").join("settings.toml");
+        config_base().map(|base| {
+            let primary = base.join("verso-reader").join("settings.toml");
+            let legacy = base.join("pdfview").join("settings.toml");
             if primary.exists() || !legacy.exists() {
                 primary
             } else {
@@ -184,12 +195,12 @@ impl Settings {
 
     /// Returns the path to `~/.config/verso-reader/session.json`.
     pub fn session_path() -> Option<PathBuf> {
-        BaseDirs::new().map(|base| base.config_dir().join("verso-reader").join("session.json"))
+        config_base().map(|base| base.join("verso-reader").join("session.json"))
     }
 
     /// Returns the path to `~/.config/verso-reader/history.json`.
     pub fn history_path() -> Option<PathBuf> {
-        BaseDirs::new().map(|base| base.config_dir().join("verso-reader").join("history.json"))
+        config_base().map(|base| base.join("verso-reader").join("history.json"))
     }
 
     /// Loads settings from `~/.config/verso-reader/settings.toml`, returning defaults on error or missing file.

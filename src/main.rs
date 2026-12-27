@@ -14,6 +14,10 @@ fn main() -> eframe::Result<()> {
     // e.g. "verso-reader path/to/file.pdf" opens that file on start,
     // or "--new-window path/to/file.pdf" to open in a new standalone window bypassing IPC.
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().skip(1).any(|a| a == "--version") {
+        println!("Verso Reader {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let is_new_window = args.iter().any(|a| a == "--new-window");
     let initial_path = args.iter().skip(1).find(|a| *a != "--new-window").cloned();
 

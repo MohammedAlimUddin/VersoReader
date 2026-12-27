@@ -21,6 +21,16 @@
 
 ## Quick Start for Users
 
+### Install or Update (One Command)
+
+Paste this into a terminal to install Verso Reader, or to update it to the newest release:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/MohammedAlimUddin/VersoReader/main/scripts/update.sh | bash
+```
+
+Your settings, reading history and annotations are kept. If Verso Reader is open, close all its windows and start it again to use the new version. Check the installed version in **About** or with `verso-reader --version`.
+
 ### Option 1: Standalone Portable Bundle (No Installation Required)
 
 Download `verso-reader-linux-x86_64.tar.gz`, extract it, and run:
@@ -96,7 +106,7 @@ bash scripts/pipeline.sh
 The pipeline automatically runs:
 1. `cargo fmt --check` (Style verification)
 2. `cargo clippy --all-targets -- -D warnings` (Strict linting)
-3. `cargo test` (63 automated unit, load, and stress tests)
+3. `cargo test` (128 automated unit, load, and stress tests)
 4. `cargo build --release` (LTO-optimized release compilation)
 5. `scripts/package.sh` (Packages `dist/verso-reader-linux-x86_64.tar.gz` and SHA256 checksum)
 

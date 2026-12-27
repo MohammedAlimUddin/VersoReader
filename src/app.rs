@@ -66,9 +66,29 @@ pub struct PdfTab {
     pub nav_future: Vec<(usize, f32)>,
     pub last_accessed: Instant,
     pub is_dormant: bool,
+    /// The worker has read every existing annotation, so our list is complete.
+    pub annotations_ready: bool,
+    /// Our list came from unsaved work and wins over what the worker reads from the file.
+    pub keep_local_annotations: bool,
+    /// A save is running, or waiting for `annotations_ready`.
+    pub save_in_progress: bool,
+    pub close_after_save: bool,
 }
 
 impl PdfTab {
+    /// Edits made while a save is pending or running would be missing from the file
+    /// but marked as saved, so they are blocked for that moment.
+    pub fn can_edit_annotations(&self) -> bool {
+        !self.save_in_progress
+    }
+
+    /// Recomputes the sidecar key from the file's current path and size.
+    fn refresh_file_key(&mut self) {
+        let file_size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        let abs_path = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+        self.file_key = DocumentAnnotations::compute_file_key(&abs_path, file_size);
+    }
+
     /// Marks the tab as dormant to free RAM, returning true if state changed.
     #[allow(dead_code)]
     pub fn deactivate(&mut self) -> bool {
@@ -297,6 +317,10 @@ pub struct PdfViewApp {
     pub last_session_save: Option<Instant>,
     pub session_restored: bool,
     pub settings_saved_toast: Option<Instant>,
+    /// Problem the user must see, shown until dismissed.
+    pub notice: Option<String>,
+    /// Close the window as soon as all running saves succeed.
+    pub close_window_after_saves: bool,
     pub show_about_modal: bool,
     pub fullscreen_quickbar_open: bool,
     pub fullscreen_page_input: String,
@@ -386,6 +410,8 @@ impl PdfViewApp {
             last_session_save: None,
             session_restored: false,
             settings_saved_toast: None,
+            notice: None,
+            close_window_after_saves: false,
             show_about_modal: false,
             fullscreen_quickbar_open: false,
             fullscreen_page_input: "1".to_string(),
@@ -477,6 +503,10 @@ impl PdfViewApp {
             nav_future: Vec::new(),
             last_accessed: Instant::now(),
             is_dormant: false,
+            annotations_ready: false,
+            keep_local_annotations: false,
+            save_in_progress: false,
+            close_after_save: false,
         };
 
         self.tabs.push(Tab::Pdf(tab));
@@ -550,6 +580,8 @@ impl PdfViewApp {
                 tab.last_annotation_change = None;
                 tab.undo_stack = UndoStack::default();
                 tab.has_unsaved_changes = false;
+                tab.annotations_ready = false;
+                tab.keep_local_annotations = false;
                 tab.freehand_stroke = None;
                 tab.editing_text_box = None;
                 tab.selected_text_box_id = None;
@@ -612,6 +644,10 @@ impl PdfViewApp {
             nav_future: Vec::new(),
             last_accessed: Instant::now(),
             is_dormant: false,
+            annotations_ready: false,
+            keep_local_annotations: false,
+            save_in_progress: false,
+            close_after_save: false,
         };
 
         // If the current active tab is an empty placeholder tab (e.g. "New Tab" with no file),
@@ -787,6 +823,12 @@ impl PdfViewApp {
         }
 
         if let Tab::Pdf(ref tab) = self.tabs[index] {
+            if tab.save_in_progress {
+                if let Tab::Pdf(ref mut tab) = self.tabs[index] {
+                    tab.close_after_save = true;
+                }
+                return;
+            }
             if tab.has_unsaved_changes {
                 self.pending_close_confirm = Some(PendingCloseConfirmation {
                     target: CloseTarget::Tab(index),
@@ -807,6 +849,18 @@ impl PdfViewApp {
         }
 
         self.update_reading_history_for_tab(index);
+
+        // An open close dialog must keep pointing at the tab it asked about
+        if let Some(confirm) = self.pending_close_confirm.as_mut() {
+            if confirm.tab_idx == index {
+                self.pending_close_confirm = None;
+            } else if confirm.tab_idx > index {
+                confirm.tab_idx -= 1;
+                if let CloseTarget::Tab(ref mut idx) = confirm.target {
+                    *idx -= 1;
+                }
+            }
+        }
 
         let closed = self.tabs.remove(index);
         if let Tab::Pdf(tab) = closed {
@@ -873,9 +927,14 @@ impl PdfViewApp {
                 if Some(tab.doc_id) != active_doc_id
                     && !tab.is_dormant
                     && !tab.path.as_os_str().is_empty()
+                    // The worker's handle is needed to save, so unsaved work stays loaded.
+                    && !tab.has_unsaved_changes
+                    && !tab.save_in_progress
+                    && tab.editing_text_box.is_none()
                     && now.duration_since(tab.last_accessed) >= dormant_timeout
                 {
                     tab.is_dormant = true;
+                    tab.annotations_ready = false;
                     to_deactivate.push(tab.doc_id);
                 }
             }
@@ -999,21 +1058,31 @@ impl PdfViewApp {
             _ => return,
         };
 
-        // If there are unsaved annotations, flush them to sidecar storage first
-        if let Some(Tab::Pdf(ref mut t)) = self.tabs.get_mut(index) {
-            if t.has_unsaved_changes && !t.file_key.is_empty() {
-                let _ = t.annotations.save_for_key(&t.file_key);
-                t.annotations_dirty = false;
-                t.has_unsaved_changes = false;
+        // Hand unsaved annotations to the new window through the sidecar
+        if let Some(Tab::Pdf(t)) = self.tabs.get(index) {
+            if t.save_in_progress {
+                return;
+            }
+            if t.has_unsaved_changes {
+                if let Err(err) = t.annotations.save_for_key(&t.file_key) {
+                    self.notice = Some(format!(
+                        "Could not move this tab because its unsaved changes could not be stored: {err}"
+                    ));
+                    return;
+                }
             }
         }
 
         // Spawn a new Verso Reader instance with --new-window
-        if let Ok(exe) = std::env::current_exe() {
-            let mut cmd = std::process::Command::new(exe);
-            cmd.arg("--new-window");
-            cmd.arg(&path);
-            let _ = cmd.spawn();
+        let spawned = std::env::current_exe().and_then(|exe| {
+            std::process::Command::new(exe)
+                .arg("--new-window")
+                .arg(&path)
+                .spawn()
+        });
+        if let Err(err) = spawned {
+            self.notice = Some(format!("Could not open a new window: {err}"));
+            return;
         }
 
         // Close the tab in the current window
@@ -1023,7 +1092,7 @@ impl PdfViewApp {
     /// Executes an undo action for annotations on the active PDF tab, syncing with the worker and clearing cached page bitmaps.
     pub fn perform_undo(&mut self, ctx: &egui::Context) {
         let undo_info = self.active_pdf_tab_mut().and_then(|tab| {
-            if tab.undo_stack.undo(&mut tab.annotations) {
+            if tab.can_edit_annotations() && tab.undo_stack.undo(&mut tab.annotations) {
                 tab.annotations_dirty = true;
                 tab.has_unsaved_changes = true;
                 tab.last_annotation_change = Some(Instant::now());
@@ -1057,7 +1126,7 @@ impl PdfViewApp {
     /// Executes a redo action for annotations on the active PDF tab, syncing with the worker and clearing cached page bitmaps.
     pub fn perform_redo(&mut self, ctx: &egui::Context) {
         let redo_info = self.active_pdf_tab_mut().and_then(|tab| {
-            if tab.undo_stack.redo(&mut tab.annotations) {
+            if tab.can_edit_annotations() && tab.undo_stack.redo(&mut tab.annotations) {
                 tab.annotations_dirty = true;
                 tab.has_unsaved_changes = true;
                 tab.last_annotation_change = Some(Instant::now());
@@ -1183,9 +1252,13 @@ impl PdfViewApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
     }
 
-    /// Saves annotations directly into the specified PDF tab.
-    pub fn save_pdf_tab(&mut self, index: usize) {
+    /// Starts saving annotations into the specified tab's PDF. Returns true if a save is running;
+    /// its outcome arrives later as `Event::Saved`.
+    pub fn save_pdf_tab(&mut self, index: usize) -> bool {
         if let Some(Tab::Pdf(tab)) = self.tabs.get_mut(index) {
+            if tab.save_in_progress {
+                return true;
+            }
             if !tab.is_loading && tab.page_count > 0 && !tab.path.as_os_str().is_empty() {
                 // If a text box was actively being edited, commit it before saving
                 if let Some(etb) = tab.editing_text_box.take() {
@@ -1202,17 +1275,105 @@ impl PdfViewApp {
                         }
                     }
                 }
-                // Ensure local sidecar JSON is up to date
+                // Keep a sidecar copy until the save is confirmed
                 if !tab.file_key.is_empty() {
                     let _ = tab.annotations.save_for_key(&tab.file_key);
                     tab.annotations_dirty = false;
                 }
-                let _ = self.tx_cmd.send(Command::SaveDoc {
-                    doc_id: tab.doc_id,
-                    path: tab.path.clone(),
-                    highlights: tab.annotations.highlights.clone(),
-                    text_boxes: tab.annotations.text_boxes.clone(),
-                });
+                tab.save_in_progress = true;
+                // With a partial list the save waits for `Event::AnnotationsReady`:
+                // it replaces the annotations in the file with exactly what the tab holds.
+                if tab.annotations_ready {
+                    Self::send_save(&self.tx_cmd, tab);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn send_save(tx_cmd: &crossbeam_channel::Sender<Command>, tab: &PdfTab) {
+        let _ = tx_cmd.send(Command::SaveDoc {
+            doc_id: tab.doc_id,
+            path: tab.path.clone(),
+            highlights: tab.annotations.highlights.clone(),
+            text_boxes: tab.annotations.text_boxes.clone(),
+        });
+    }
+
+    /// Applies the outcome of a save. On success a tab waiting to close is closed;
+    /// on failure everything stays open and the error is shown.
+    fn finish_save(&mut self, doc_id: DocId, success: bool, error: Option<String>) {
+        let Some((idx, tab)) = self.tabs.iter_mut().enumerate().find_map(|(i, t)| match t {
+            Tab::Pdf(pdf) if pdf.doc_id == doc_id => Some((i, pdf)),
+            _ => None,
+        }) else {
+            return;
+        };
+        tab.save_in_progress = false;
+        let close = std::mem::take(&mut tab.close_after_save);
+        if success {
+            tab.has_unsaved_changes = false;
+            DocumentAnnotations::delete_for_key(&tab.file_key);
+            tab.refresh_file_key();
+            self.render_generation += 1;
+            self.pending_render_requests.clear();
+            if close {
+                self.force_close_tab(idx);
+            }
+        } else {
+            tab.has_unsaved_changes = true;
+            self.close_window_after_saves = false;
+            self.notice = Some(format!(
+                "Could not save \u{201c}{}\u{201d}. Your changes are still open here.\n{}",
+                tab.title,
+                error.unwrap_or_else(|| "Unknown error".to_string())
+            ));
+        }
+    }
+
+    /// First tab with unsaved changes that is not already being saved.
+    fn next_unsaved_tab(&self) -> Option<(usize, String)> {
+        self.tabs.iter().enumerate().find_map(|(i, t)| match t {
+            Tab::Pdf(pdf) if pdf.has_unsaved_changes && !pdf.save_in_progress => {
+                Some((i, pdf.title.clone()))
+            }
+            _ => None,
+        })
+    }
+
+    fn any_save_in_progress(&self) -> bool {
+        self.tabs
+            .iter()
+            .any(|t| matches!(t, Tab::Pdf(pdf) if pdf.save_in_progress))
+    }
+
+    /// Moves window closing forward: ask about the next unsaved tab, wait for running saves,
+    /// or report true when it is safe to close.
+    fn advance_window_close(&mut self) -> bool {
+        self.pending_close_confirm = None;
+        self.close_window_after_saves = false;
+        if let Some((idx, title)) = self.next_unsaved_tab() {
+            self.pending_close_confirm = Some(PendingCloseConfirmation {
+                target: CloseTarget::Window,
+                tab_idx: idx,
+                doc_title: title,
+            });
+            false
+        } else if self.any_save_in_progress() {
+            self.close_window_after_saves = true;
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Drops a tab's unsaved work after the user chose not to save it.
+    fn discard_unsaved(&mut self, index: usize) {
+        if let Some(Tab::Pdf(tab)) = self.tabs.get_mut(index) {
+            if tab.has_unsaved_changes {
+                DocumentAnnotations::delete_for_key(&tab.file_key);
+                tab.has_unsaved_changes = false;
             }
         }
     }
@@ -1224,20 +1385,7 @@ impl PdfViewApp {
 
     /// Requests closing the window. If any tab has unsaved changes, asks for confirmation first.
     pub fn request_close_window(&mut self, ctx: &egui::Context) {
-        if let Some((idx, title)) = self.tabs.iter().enumerate().find_map(|(i, t)| {
-            if let Tab::Pdf(pdf) = t {
-                if pdf.has_unsaved_changes {
-                    return Some((i, pdf.title.clone()));
-                }
-            }
-            None
-        }) {
-            self.pending_close_confirm = Some(PendingCloseConfirmation {
-                target: CloseTarget::Window,
-                tab_idx: idx,
-                doc_title: title,
-            });
-        } else {
+        if self.advance_window_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -1531,22 +1679,10 @@ impl eframe::App for PdfViewApp {
 
         // Window close requested by OS or window manager
         if ctx.input(|i| i.viewport().close_requested()) {
-            if let Some((idx, title)) = self.tabs.iter().enumerate().find_map(|(i, t)| {
-                if let Tab::Pdf(pdf) = t {
-                    if pdf.has_unsaved_changes {
-                        return Some((i, pdf.title.clone()));
-                    }
-                }
-                None
-            }) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.pending_close_confirm = Some(PendingCloseConfirmation {
-                    target: CloseTarget::Window,
-                    tab_idx: idx,
-                    doc_title: title,
-                });
-            } else {
+            if self.advance_window_close() {
                 self.save_session_and_history();
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
         }
 
@@ -1623,7 +1759,7 @@ impl eframe::App for PdfViewApp {
             // Delete selected text box shortcut: Delete
             if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
                 let delete_info = self.active_pdf_tab_mut().and_then(|tab| {
-                    if tab.editing_text_box.is_none() {
+                    if tab.editing_text_box.is_none() && tab.can_edit_annotations() {
                         if let Some(sel_id) = tab.selected_text_box_id.take() {
                             if let Some(pos) = tab
                                 .annotations
@@ -1875,7 +2011,8 @@ impl eframe::App for PdfViewApp {
                         }
                     }
                     if let Some(idx) = found_tab {
-                        self.active_tab_idx = idx;
+                        // Also wakes the tab if it was asleep
+                        self.switch_to_tab(idx);
                     } else if self.pdfium_status == PdfiumStatus::Ready {
                         self.open_pdf_tab(path);
                     } else if self.pdfium_status == PdfiumStatus::Initializing {
@@ -1933,6 +2070,8 @@ impl eframe::App for PdfViewApp {
                                 tab.is_loading = false;
                                 tab.outline_loading = true;
                                 let _ = self.tx_cmd.send(Command::Outline { doc_id });
+                                tab.annotations_ready = false;
+                                tab.keep_local_annotations = tab.has_unsaved_changes;
                                 if tab.has_unsaved_changes {
                                     // Preserve unsaved in-memory annotations across dormant reload
                                     let _ = self.tx_cmd.send(Command::SyncAnnotations {
@@ -1941,18 +2080,20 @@ impl eframe::App for PdfViewApp {
                                         text_boxes: tab.annotations.text_boxes.clone(),
                                     });
                                 } else if !tab.path.as_os_str().is_empty() {
-                                    let file_size =
-                                        std::fs::metadata(&tab.path).map(|m| m.len()).unwrap_or(0);
-                                    let abs_path = std::fs::canonicalize(&tab.path)
-                                        .unwrap_or_else(|_| tab.path.clone());
-                                    tab.file_key =
-                                        DocumentAnnotations::compute_file_key(&abs_path, file_size);
+                                    tab.refresh_file_key();
                                     tab.annotations_dirty = false;
-                                    let sidecar = DocumentAnnotations::load_for_key(&tab.file_key);
-                                    if !sidecar.highlights.is_empty()
-                                        || !sidecar.text_boxes.is_empty()
+                                    if let Some(sidecar) =
+                                        DocumentAnnotations::load_unsaved(&tab.file_key, &tab.path)
                                     {
+                                        // Unsaved work from a detached tab or a failed save
                                         tab.annotations = sidecar;
+                                        tab.has_unsaved_changes = true;
+                                        tab.keep_local_annotations = true;
+                                        let _ = self.tx_cmd.send(Command::SyncAnnotations {
+                                            doc_id,
+                                            highlights: tab.annotations.highlights.clone(),
+                                            text_boxes: tab.annotations.text_boxes.clone(),
+                                        });
                                     } else {
                                         tab.annotations.highlights = annotations;
                                         tab.annotations.text_boxes = text_boxes;
@@ -1974,6 +2115,9 @@ impl eframe::App for PdfViewApp {
                     for tab_item in &mut self.tabs {
                         if let Tab::Pdf(ref mut tab) = tab_item {
                             if tab.doc_id == doc_id {
+                                if tab.keep_local_annotations {
+                                    break;
+                                }
                                 let mut changed = false;
                                 for hl in annotations {
                                     let exists = tab.annotations.highlights.iter().any(|e| {
@@ -2023,11 +2167,41 @@ impl eframe::App for PdfViewApp {
                         }
                     }
                 }
+                Event::AnnotationsReady { doc_id } => {
+                    let tab = self.tabs.iter_mut().find_map(|t| match t {
+                        Tab::Pdf(pdf) if pdf.doc_id == doc_id => Some(pdf),
+                        _ => None,
+                    });
+                    if let Some(tab) = tab {
+                        tab.annotations_ready = true;
+                        tab.keep_local_annotations = false;
+                        if tab.has_unsaved_changes {
+                            // Edits made during loading were synced from a partial list. The worker
+                            // now knows every annotated page, so bring it fully up to date.
+                            let _ = self.tx_cmd.send(Command::SyncAnnotations {
+                                doc_id,
+                                highlights: tab.annotations.highlights.clone(),
+                                text_boxes: tab.annotations.text_boxes.clone(),
+                            });
+                            self.render_generation += 1;
+                            self.pending_render_requests.clear();
+                            ctx.request_repaint();
+                        }
+                        if tab.save_in_progress {
+                            Self::send_save(&self.tx_cmd, tab);
+                        }
+                    }
+                }
                 Event::OpenError { doc_id, error } => {
                     for tab_item in &mut self.tabs {
                         if let Tab::Pdf(ref mut tab) = tab_item {
                             if tab.doc_id == doc_id {
                                 tab.is_loading = false;
+                                // No scan will run; let a save attempt report the real problem
+                                tab.annotations_ready = true;
+                                if tab.save_in_progress {
+                                    Self::send_save(&self.tx_cmd, tab);
+                                }
                                 tab.loading_message = error.clone();
                                 break;
                             }
@@ -2163,20 +2337,12 @@ impl eframe::App for PdfViewApp {
                     success,
                     error,
                 } => {
-                    for tab_item in &mut self.tabs {
-                        if let Tab::Pdf(ref mut tab) = tab_item {
-                            if tab.doc_id == doc_id {
-                                if success {
-                                    tab.has_unsaved_changes = false;
-                                    self.render_generation += 1;
-                                    ctx.request_repaint();
-                                } else if let Some(err) = error {
-                                    eprintln!("Failed to save PDF {}: {}", tab.path.display(), err);
-                                }
-                                break;
-                            }
-                        }
+                    self.finish_save(doc_id, success, error);
+                    if self.close_window_after_saves && self.advance_window_close() {
+                        self.save_session_and_history();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
+                    ctx.request_repaint();
                 }
             }
         }
@@ -2386,7 +2552,11 @@ impl eframe::App for PdfViewApp {
                                     text_color: self.settings.text_color,
                                     can_save: self
                                         .active_pdf_tab()
-                                        .map(|t| !t.is_loading && t.page_count > 0)
+                                        .map(|t| {
+                                            !t.is_loading
+                                                && t.page_count > 0
+                                                && t.can_edit_annotations()
+                                        })
                                         .unwrap_or(false),
                                     has_unsaved_changes: self
                                         .active_pdf_tab()
@@ -2394,11 +2564,17 @@ impl eframe::App for PdfViewApp {
                                         .unwrap_or(false),
                                     can_undo: self
                                         .active_pdf_tab()
-                                        .map(|t| !t.undo_stack.undo.is_empty())
+                                        .map(|t| {
+                                            t.can_edit_annotations()
+                                                && !t.undo_stack.undo.is_empty()
+                                        })
                                         .unwrap_or(false),
                                     can_redo: self
                                         .active_pdf_tab()
-                                        .map(|t| !t.undo_stack.redo.is_empty())
+                                        .map(|t| {
+                                            t.can_edit_annotations()
+                                                && !t.undo_stack.redo.is_empty()
+                                        })
                                         .unwrap_or(false),
                                     can_go_back: self
                                         .active_pdf_tab()
@@ -3204,6 +3380,7 @@ impl eframe::App for PdfViewApp {
                         context_menu: Option<ContextMenuState>,
                         pending_text_requests: HashSet<usize>,
                         active_tool: ActiveTool,
+                        can_edit: bool,
                         annotations: DocumentAnnotations,
                         undo_stack: UndoStack,
                         annotations_dirty: bool,
@@ -3244,6 +3421,7 @@ impl eframe::App for PdfViewApp {
                                 context_menu: tab.context_menu,
                                 pending_text_requests: tab.pending_text_requests.clone(),
                                 active_tool: tab.active_tool,
+                                can_edit: tab.can_edit_annotations(),
                                 annotations: std::mem::take(&mut tab.annotations),
                                 undo_stack: std::mem::take(&mut tab.undo_stack),
                                 annotations_dirty: tab.annotations_dirty,
@@ -3301,6 +3479,7 @@ impl eframe::App for PdfViewApp {
                         mut context_menu,
                         pending_text_requests,
                         active_tool,
+                        can_edit,
                         mut annotations,
                         mut undo_stack,
                         mut annotations_dirty,
@@ -3331,6 +3510,7 @@ impl eframe::App for PdfViewApp {
                             &mut drag_start,
                             &mut context_menu,
                             active_tool,
+                            can_edit,
                             self.settings.highlighter_color,
                             self.settings.highlighter_thickness,
                             self.settings.pen_color,
@@ -3984,7 +4164,7 @@ impl eframe::App for PdfViewApp {
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 egui::RichText::new(
-                                                    "Verso Reader 2.0.0 ",
+                                                    concat!("Verso Reader ", env!("CARGO_PKG_VERSION"), " "),
                                                 )
                                                 .color(palette.text_secondary)
                                                 .size(12.0),
@@ -4283,70 +4463,59 @@ impl eframe::App for PdfViewApp {
             if dismiss {
                 self.pending_close_confirm = None;
             } else if do_save {
-                match confirm.target {
-                    CloseTarget::Tab(idx) => {
-                        self.save_pdf_tab(idx);
-                        self.force_close_tab(idx);
-                        self.pending_close_confirm = None;
-                    }
-                    CloseTarget::Window => {
-                        self.save_pdf_tab(confirm.tab_idx);
-                        if let Some((next_idx, next_title)) =
-                            self.tabs.iter().enumerate().find_map(|(i, t)| {
-                                if i != confirm.tab_idx {
-                                    if let Tab::Pdf(pdf) = t {
-                                        if pdf.has_unsaved_changes {
-                                            return Some((i, pdf.title.clone()));
-                                        }
-                                    }
-                                }
-                                None
-                            })
-                        {
-                            self.pending_close_confirm = Some(PendingCloseConfirmation {
-                                target: CloseTarget::Window,
-                                tab_idx: next_idx,
-                                doc_title: next_title,
-                            });
-                        } else {
-                            self.pending_close_confirm = None;
-                            self.save_session_and_history();
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.pending_close_confirm = None;
+                // The tab or window closes once the worker confirms the save.
+                if self.save_pdf_tab(confirm.tab_idx) {
+                    match confirm.target {
+                        CloseTarget::Tab(idx) => {
+                            if let Some(Tab::Pdf(tab)) = self.tabs.get_mut(idx) {
+                                tab.close_after_save = true;
+                            }
+                        }
+                        CloseTarget::Window => {
+                            self.advance_window_close();
                         }
                     }
                 }
             } else if do_discard {
+                self.pending_close_confirm = None;
+                self.discard_unsaved(confirm.tab_idx);
                 match confirm.target {
-                    CloseTarget::Tab(idx) => {
-                        self.force_close_tab(idx);
-                        self.pending_close_confirm = None;
-                    }
+                    CloseTarget::Tab(idx) => self.force_close_tab(idx),
                     CloseTarget::Window => {
-                        if let Some(Tab::Pdf(pdf)) = self.tabs.get_mut(confirm.tab_idx) {
-                            pdf.has_unsaved_changes = false;
-                        }
-                        if let Some((next_idx, next_title)) =
-                            self.tabs.iter().enumerate().find_map(|(i, t)| {
-                                if let Tab::Pdf(pdf) = t {
-                                    if pdf.has_unsaved_changes {
-                                        return Some((i, pdf.title.clone()));
-                                    }
-                                }
-                                None
-                            })
-                        {
-                            self.pending_close_confirm = Some(PendingCloseConfirmation {
-                                target: CloseTarget::Window,
-                                tab_idx: next_idx,
-                                doc_title: next_title,
-                            });
-                        } else {
-                            self.pending_close_confirm = None;
+                        if self.advance_window_close() {
                             self.save_session_and_history();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                     }
                 }
+            }
+        }
+
+        // Problems stay visible until dismissed; the waiting hint clears itself
+        let loading_hint = self
+            .active_pdf_tab()
+            .is_some_and(|t| t.save_in_progress && !t.annotations_ready)
+            .then(|| "Loading annotations. Saving when done\u{2026}".to_string());
+        if let Some(text) = self.notice.clone().or(loading_hint) {
+            let mut dismissed = false;
+            egui::Area::new(egui::Id::new("notice_area"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0))
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .fill(palette.card_bg)
+                        .inner_margin(egui::Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_max_width(520.0);
+                            ui.label(egui::RichText::new(text).color(palette.text_primary));
+                            if self.notice.is_some() {
+                                dismissed = ui.button("Dismiss").clicked();
+                            }
+                        });
+                });
+            if dismissed {
+                self.notice = None;
             }
         }
 
@@ -4383,7 +4552,7 @@ impl eframe::App for PdfViewApp {
                                     );
                                     ui.label(
                                         egui::RichText::new(
-                                            "Version 2.1.0 • Minimalist PDF Reader",
+                                            concat!("Version ", env!("CARGO_PKG_VERSION"), " • Minimalist PDF Reader"),
                                         )
                                         .color(palette.text_muted)
                                         .size(12.0),
@@ -4546,6 +4715,8 @@ mod tests {
             last_session_save: None,
             session_restored: true,
             settings_saved_toast: None,
+            notice: None,
+            close_window_after_saves: false,
             metrics: SystemMetrics::default(),
             show_about_modal: false,
             fullscreen_quickbar_open: false,
@@ -4603,6 +4774,10 @@ mod tests {
             nav_future: Vec::new(),
             last_accessed: Instant::now(),
             is_dormant: false,
+            annotations_ready: false,
+            keep_local_annotations: false,
+            save_in_progress: false,
+            close_after_save: false,
         };
 
         app.tabs.push(Tab::Pdf(tab.clone()));
@@ -4674,6 +4849,8 @@ mod tests {
             last_session_save: None,
             session_restored: true,
             settings_saved_toast: None,
+            notice: None,
+            close_window_after_saves: false,
             metrics: SystemMetrics::default(),
             show_about_modal: false,
             fullscreen_quickbar_open: false,
@@ -4766,6 +4943,10 @@ mod tests {
             nav_future: Vec::new(),
             last_accessed: Instant::now(),
             is_dormant: false,
+            annotations_ready: false,
+            keep_local_annotations: false,
+            save_in_progress: false,
+            close_after_save: false,
         };
 
         // Initially no history
@@ -4881,6 +5062,8 @@ mod tests {
             last_session_save: None,
             session_restored: true,
             settings_saved_toast: None,
+            notice: None,
+            close_window_after_saves: false,
             metrics: SystemMetrics::default(),
             show_about_modal: false,
             fullscreen_quickbar_open: false,
@@ -4935,6 +5118,10 @@ mod tests {
             nav_future: Vec::new(),
             last_accessed: Instant::now(),
             is_dormant: false,
+            annotations_ready: false,
+            keep_local_annotations: false,
+            save_in_progress: false,
+            close_after_save: false,
         };
 
         app.tabs.push(Tab::Pdf(dummy_tab));
@@ -4991,6 +5178,8 @@ mod tests {
             last_session_save: None,
             session_restored: true,
             settings_saved_toast: None,
+            notice: None,
+            close_window_after_saves: false,
             show_about_modal: false,
             fullscreen_quickbar_open: false,
             fullscreen_page_input: "1".to_string(),
@@ -5074,6 +5263,8 @@ mod tests {
             last_session_save: None,
             session_restored: false, // Session restoration in progress
             settings_saved_toast: None,
+            notice: None,
+            close_window_after_saves: false,
             show_about_modal: false,
             fullscreen_quickbar_open: false,
             fullscreen_page_input: "1".to_string(),
@@ -5129,6 +5320,8 @@ mod tests {
             last_session_save: None,
             session_restored: true,
             settings_saved_toast: None,
+            notice: None,
+            close_window_after_saves: false,
             show_about_modal: false,
             fullscreen_quickbar_open: false,
             fullscreen_page_input: "1".to_string(),
@@ -5185,6 +5378,10 @@ mod tests {
             nav_future: Vec::new(),
             last_accessed: Instant::now(),
             is_dormant: false,
+            annotations_ready: false,
+            keep_local_annotations: false,
+            save_in_progress: false,
+            close_after_save: false,
         };
 
         let mut tab1 = tab0.clone();
@@ -5287,6 +5484,8 @@ mod tests {
             last_session_save: None,
             session_restored: true,
             settings_saved_toast: None,
+            notice: None,
+            close_window_after_saves: false,
             show_about_modal: false,
             fullscreen_quickbar_open: false,
             fullscreen_page_input: "1".to_string(),
@@ -5368,6 +5567,8 @@ mod tests {
             last_session_save: None,
             session_restored: true,
             settings_saved_toast: None,
+            notice: None,
+            close_window_after_saves: false,
             show_about_modal: false,
             fullscreen_quickbar_open: false,
             fullscreen_page_input: "1".to_string(),
@@ -5424,6 +5625,10 @@ mod tests {
             nav_future: Vec::new(),
             last_accessed: Instant::now(),
             is_dormant: false,
+            annotations_ready: false,
+            keep_local_annotations: false,
+            save_in_progress: false,
+            close_after_save: false,
         };
 
         let mut tab1 = tab0.clone();
@@ -5501,6 +5706,8 @@ mod tests {
             last_session_save: None,
             session_restored: true,
             settings_saved_toast: None,
+            notice: None,
+            close_window_after_saves: false,
             show_about_modal: false,
             fullscreen_quickbar_open: false,
             fullscreen_page_input: "1".to_string(),
@@ -5575,6 +5782,8 @@ mod tests {
             last_session_save: None,
             session_restored: true,
             settings_saved_toast: None,
+            notice: None,
+            close_window_after_saves: false,
             show_about_modal: false,
             fullscreen_quickbar_open: false,
             fullscreen_page_input: "1".to_string(),
@@ -5670,6 +5879,8 @@ mod tests {
             last_session_save: None,
             session_restored: false,
             settings_saved_toast: None,
+            notice: None,
+            close_window_after_saves: false,
             show_about_modal: false,
             fullscreen_quickbar_open: false,
             fullscreen_page_input: "1".to_string(),
@@ -5777,6 +5988,8 @@ mod tests {
             last_session_save: None,
             session_restored: false,
             settings_saved_toast: None,
+            notice: None,
+            close_window_after_saves: false,
             show_about_modal: false,
             fullscreen_quickbar_open: false,
             fullscreen_page_input: "1".to_string(),
@@ -5798,5 +6011,265 @@ mod tests {
             1,
             "Detaching when only 1 tab exists must not close or detach the tab"
         );
+    }
+
+    /// App with `n` loaded, unsaved tabs (doc ids 1..=n) and the worker's command channel.
+    /// `session_restored` is false so the tests never write the user's session files.
+    fn app_with_unsaved_tabs(n: usize) -> (PdfViewApp, crossbeam_channel::Receiver<Command>) {
+        let (tx_cmd, rx_cmd) = crossbeam_channel::unbounded();
+        let (_, rx_evt) = crossbeam_channel::unbounded();
+        let mut app = PdfViewApp {
+            tx_cmd,
+            rx_evt,
+            pdfium_status: PdfiumStatus::Ready,
+            tabs: Vec::new(),
+            active_tab_idx: 0,
+            next_doc_id: 1,
+            pending_close_confirm: None,
+            path_bar: PathBar::new(),
+            toolbar: Toolbar::new(),
+            is_fullscreen: false,
+            pending_open_path: None,
+            rx_file_chooser: None,
+            cache: TextureCache::default(),
+            text_cache: PageTextCache::default(),
+            pending_render_requests: HashSet::new(),
+            render_generation: 0,
+            debug_visible: false,
+            last_frame_time: Instant::now(),
+            frame_time_ms: 16.0,
+            metrics: SystemMetrics::default(),
+            #[cfg(target_os = "linux")]
+            rx_pinch_gesture: None,
+            #[cfg(target_os = "linux")]
+            wayland_gesture_init_attempted: true,
+            pinch_active: false,
+            pinch_last_active: None,
+            last_scroll_unit: None,
+            last_window_title: String::new(),
+            settings: Settings::default(),
+            draft_settings: Settings::default(),
+            reading_history: crate::settings::ReadingHistory::default(),
+            last_session_save: None,
+            session_restored: false,
+            settings_saved_toast: None,
+            notice: None,
+            close_window_after_saves: false,
+            show_about_modal: false,
+            fullscreen_quickbar_open: false,
+            fullscreen_page_input: "1".to_string(),
+            fullscreen_is_editing_page: false,
+            #[cfg(unix)]
+            _ipc_server: None,
+            #[cfg(unix)]
+            rx_ipc: None,
+        };
+        for i in 0..n {
+            app.create_empty_tab();
+            if let Some(Tab::Pdf(tab)) = app.tabs.last_mut() {
+                tab.path = PathBuf::from(format!("/nonexistent/verso_{i}.pdf"));
+                tab.title = format!("doc{i}");
+                tab.page_count = 1;
+                tab.annotations_ready = true;
+                tab.has_unsaved_changes = true;
+            }
+        }
+        (app, rx_cmd)
+    }
+
+    fn pdf_tab(app: &PdfViewApp, idx: usize) -> &PdfTab {
+        match &app.tabs[idx] {
+            Tab::Pdf(tab) => tab,
+            Tab::Settings => panic!("Expected Tab::Pdf"),
+        }
+    }
+
+    fn sample_text_box() -> crate::annotations::TextBox {
+        crate::annotations::TextBox {
+            id: 1,
+            page: 0,
+            pos: [10.0, 10.0],
+            text: "note".to_string(),
+            font_size: 16.0,
+            color: crate::annotations::AnnotationColor::new(0, 0, 0),
+            width: 180.0,
+        }
+    }
+
+    #[test]
+    fn test_failed_save_keeps_tab_open_and_shows_error() {
+        let (mut app, _rx) = app_with_unsaved_tabs(2);
+        assert!(app.save_pdf_tab(0));
+        app.close_tab(0);
+        assert_eq!(app.tabs.len(), 2, "must wait for the save");
+
+        app.finish_save(1, false, Some("disk full".to_string()));
+        assert_eq!(app.tabs.len(), 2);
+        assert!(pdf_tab(&app, 0).has_unsaved_changes);
+        assert!(app.notice.as_ref().unwrap().contains("disk full"));
+    }
+
+    #[test]
+    fn test_tab_closes_after_confirmed_save_and_dialog_follows_its_tab() {
+        let (mut app, _rx) = app_with_unsaved_tabs(3);
+        assert!(app.save_pdf_tab(0));
+        app.close_tab(0);
+        app.close_tab(2); // dialog now asks about doc2
+        app.finish_save(1, true, None);
+
+        assert_eq!(app.tabs.len(), 2);
+        let confirm = app.pending_close_confirm.clone().expect("dialog stays");
+        assert_eq!(confirm.target, CloseTarget::Tab(1));
+        assert_eq!(pdf_tab(&app, confirm.tab_idx).title, "doc2");
+    }
+
+    #[test]
+    fn test_window_close_waits_for_every_save() {
+        let (mut app, _rx) = app_with_unsaved_tabs(2);
+        assert!(!app.advance_window_close());
+        assert_eq!(app.pending_close_confirm.as_ref().unwrap().tab_idx, 0);
+
+        assert!(app.save_pdf_tab(0));
+        assert!(!app.advance_window_close());
+        assert_eq!(app.pending_close_confirm.as_ref().unwrap().tab_idx, 1);
+
+        assert!(app.save_pdf_tab(1));
+        assert!(!app.advance_window_close());
+        assert!(app.close_window_after_saves);
+
+        app.finish_save(1, true, None);
+        assert!(!app.advance_window_close());
+        app.finish_save(2, true, None);
+        assert!(app.advance_window_close());
+    }
+
+    /// Runs the real `update()` loop against a real worker until `done`, like the window would.
+    fn run_until(app: &mut PdfViewApp, ctx: &egui::Context, done: impl Fn(&PdfViewApp) -> bool) {
+        let mut frame = eframe::Frame::_new_kittest();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(app) {
+            assert!(Instant::now() < deadline, "timed out");
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                eframe::App::update(app, ctx, &mut frame);
+            });
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// App wired to a real worker. `PdfiumReady` is consumed here because handling it
+    /// would restore, and later overwrite, the user's own session.
+    fn live_app() -> (PdfViewApp, egui::Context) {
+        let ctx = egui::Context::default();
+        let (mut app, _rx) = app_with_unsaved_tabs(0);
+        let (tx, rx) = start_worker(ctx.clone());
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::PdfiumReady)
+        ));
+        app.tx_cmd = tx;
+        app.rx_evt = rx;
+        (app, ctx)
+    }
+
+    #[test]
+    fn test_save_during_loading_waits_and_keeps_every_annotation() {
+        use crate::pdf::worker::tests as w;
+        let _lock = w::TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let pdf = w::annotated_pdf(
+            "ui_save",
+            &[w::sample_highlight(w::LATE_PAGE)],
+            &[w::sample_text_box(w::LATE_PAGE, "existing")],
+        );
+        let (mut app, ctx) = live_app();
+        app.open_pdf_tab_with_state(pdf.0.clone(), 1, 0.0, 1.0, 0);
+
+        // Deliver only `Opened`, then edit and save before any scan result is seen.
+        let opened = app.rx_evt.recv_timeout(Duration::from_secs(5)).unwrap();
+        let live_rx = app.rx_evt.clone();
+        let (tx, only_opened) = crossbeam_channel::unbounded();
+        tx.send(opened).unwrap();
+        app.rx_evt = only_opened;
+        run_until(&mut app, &ctx, |a| pdf_tab(a, 0).page_count > 0);
+        if let Some(Tab::Pdf(tab)) = app.tabs.get_mut(0) {
+            tab.annotations.text_boxes.push(sample_text_box());
+            tab.has_unsaved_changes = true;
+        }
+        app.save_active_pdf();
+        assert!(pdf_tab(&app, 0).save_in_progress && !pdf_tab(&app, 0).annotations_ready);
+
+        app.rx_evt = live_rx;
+        run_until(&mut app, &ctx, |a| !pdf_tab(a, 0).save_in_progress);
+        assert_eq!(app.notice, None);
+        assert!(!pdf_tab(&app, 0).has_unsaved_changes);
+        let _ = app.tx_cmd.send(Command::Shutdown);
+
+        let (highlights, text_boxes) = w::read_annotations(&pdf.0);
+        assert_eq!(highlights.len(), 1);
+        assert_eq!(text_boxes.len(), 2);
+    }
+
+    #[test]
+    fn test_detached_work_is_restored_as_unsaved_and_saveable() {
+        use crate::pdf::worker::tests as w;
+        let _lock = w::TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let pdf = w::annotated_pdf("ui_detach", &[w::sample_highlight(w::LATE_PAGE)], &[]);
+        // What detaching writes: the highlight was erased and a note was added.
+        let size = std::fs::metadata(&pdf.0).unwrap().len();
+        let key =
+            DocumentAnnotations::compute_file_key(&std::fs::canonicalize(&pdf.0).unwrap(), size);
+        let mut unsaved = DocumentAnnotations::default();
+        unsaved.text_boxes.push(sample_text_box());
+        std::thread::sleep(Duration::from_millis(20));
+        unsaved.save_for_key(&key).unwrap();
+
+        let (mut app, ctx) = live_app();
+        app.open_pdf_tab_with_state(pdf.0.clone(), 1, 0.0, 1.0, 0);
+        run_until(&mut app, &ctx, |a| pdf_tab(a, 0).annotations_ready);
+        assert!(pdf_tab(&app, 0).has_unsaved_changes);
+        assert!(pdf_tab(&app, 0).annotations.highlights.is_empty());
+
+        app.save_active_pdf();
+        run_until(&mut app, &ctx, |a| !pdf_tab(a, 0).save_in_progress);
+        let _ = app.tx_cmd.send(Command::Shutdown);
+        let sidecar_gone = !DocumentAnnotations::storage_path(&key).unwrap().exists();
+        DocumentAnnotations::delete_for_key(&key);
+
+        assert_eq!(app.notice, None);
+        assert!(sidecar_gone);
+        let (highlights, text_boxes) = w::read_annotations(&pdf.0);
+        assert_eq!((highlights.len(), text_boxes.len()), (0, 1));
+    }
+
+    #[test]
+    fn test_unsaved_tab_never_sleeps() {
+        let (mut app, _rx) = app_with_unsaved_tabs(2);
+        if let Some(Tab::Pdf(tab)) = app.tabs.get_mut(0) {
+            tab.last_accessed = Instant::now() - Duration::from_secs(3600);
+        }
+        app.check_dormant_tabs();
+        assert!(!pdf_tab(&app, 0).is_dormant);
+    }
+
+    #[test]
+    fn test_sidecar_only_restored_when_newer_than_pdf() {
+        let pdf = std::env::temp_dir().join(format!("verso_sidecar_{}.pdf", std::process::id()));
+        let key = DocumentAnnotations::compute_file_key(&pdf, 4);
+        let mut unsaved = DocumentAnnotations::default();
+        unsaved.text_boxes.push(sample_text_box());
+        let file = std::fs::File::create(&pdf).unwrap();
+        unsaved.save_for_key(&key).unwrap();
+
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        let newer = DocumentAnnotations::load_unsaved(&key, &pdf);
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        let older = DocumentAnnotations::load_unsaved(&key, &pdf);
+        DocumentAnnotations::delete_for_key(&key);
+        std::fs::remove_file(&pdf).unwrap();
+
+        assert_eq!(newer, Some(unsaved));
+        assert_eq!(older, None);
+        assert_eq!(DocumentAnnotations::load_unsaved(&key, &pdf), None);
     }
 }

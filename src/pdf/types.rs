@@ -472,6 +472,8 @@ pub enum Event {
         annotations: Vec<crate::annotations::Highlight>,
         text_boxes: Vec<crate::annotations::TextBox>,
     },
+    /// Every page's existing annotations have been read; editing and saving are now safe.
+    AnnotationsReady { doc_id: DocId },
     /// Search results streamed per page.
     SearchResults {
         doc_id: DocId,

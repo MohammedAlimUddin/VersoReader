@@ -365,8 +365,29 @@ impl DocumentAnnotations {
         })
     }
 
+    /// Loads unsaved work left behind for `pdf_path` (a detached tab or a failed save).
+    /// A sidecar older than the PDF was already superseded by a later save, so it is ignored.
+    pub fn load_unsaved(file_key: &str, pdf_path: &Path) -> Option<Self> {
+        let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+        let sidecar_path = Self::storage_path(file_key)?;
+        if modified(&sidecar_path)? <= modified(pdf_path)? {
+            return None;
+        }
+        let sidecar = Self::load_for_key(file_key);
+        (!sidecar.highlights.is_empty() || !sidecar.text_boxes.is_empty()).then_some(sidecar)
+    }
+
+    /// Removes the sidecar for the given file key once its contents are saved or discarded.
+    pub fn delete_for_key(file_key: &str) {
+        if file_key.is_empty() {
+            return;
+        }
+        if let Some(path) = Self::storage_path(file_key) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
     /// Loads annotations from disk for the given file key, returning empty annotations if not found.
-    #[allow(dead_code)]
     pub fn load_for_key(file_key: &str) -> Self {
         if let Some(path) = Self::storage_path(file_key) {
             if path.exists() {

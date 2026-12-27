@@ -1563,8 +1563,21 @@
   - [x] Drag tab horizontally between other tabs: existing tabs smoothly slide left or right with 160ms fluid animation to open up a docking slot.
   - [x] Release tab: drops smoothly into the target slot and session persists.
 
+---
 
-
-
-
-
+## v2.2.0 — Annotation Safety & One-Command Updates
+- **Status:** Completed
+- **Done:**
+  1. Existing annotations are read in every open document, and always before a page is rewritten.
+  2. Erasing the last highlight on a page persists after saving.
+  3. Closing waits for the save to be confirmed; save errors are shown in the app.
+  4. Detached tabs restore their unsaved work as unsaved changes. Tabs with unsaved changes no longer sleep.
+  5. Opening a PDF from the file manager wakes its sleeping tab.
+  6. Tests use a temporary config folder instead of the user's own.
+  7. `scripts/update.sh` installs or updates to the latest release. The version in the UI comes from `Cargo.toml`, and packaging fails if a release tag does not match it.
+- **Known limitation:** saving converts other apps' sticky notes to text boxes and joins multi-stroke ink.
+- **Releasing:** bump `version` in `Cargo.toml`, commit, then push the matching `vX.Y.Z` tag.
+- **Manual Verification Checklist:**
+  - [ ] Edit and save three annotated PDFs opened together, then check them in another viewer.
+  - [ ] Detach a tab with unsaved strokes: they show in the new window and closing asks to save.
+  - [ ] Save a PDF in a read-only folder: the error appears and the tab stays open.
